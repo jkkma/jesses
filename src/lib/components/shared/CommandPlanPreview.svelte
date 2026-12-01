@@ -14,9 +14,10 @@
   let generation = 0;
   async function copyStageArgs(index: number, args: string[]) {
     const text = JSON.stringify(args, null, 2);
-    if (await copyTextWithFeedback(text)) {
-      copiedStage = index;
-      clearTimeout(copyTimer);
+    const copied = await copyTextWithFeedback(text);
+    copiedStage = copied ? index : null;
+    clearTimeout(copyTimer);
+    if (copied) {
       copyTimer = setTimeout(() => {
         copiedStage = null;
       }, 2000);

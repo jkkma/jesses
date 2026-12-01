@@ -757,7 +757,11 @@ inputSizeBytes?: string | null,
 /**
  * Verified output file bytes captured only after successful publication.
  */
-outputSizeBytes?: string | null, encoderProgress?: EncoderProgress | null, progressSeconds: number | null, durationSeconds: number | null, logs: Array<string>, error: AppError | null, logPath: string | null, };
+outputSizeBytes?: string | null, encoderProgress?: EncoderProgress | null, progressSeconds: number | null, durationSeconds: number | null,
+/**
+ * Sequence of the first retained line, including after history is compacted.
+ */
+logStartSequence: number, logs: Array<string>, error: AppError | null, logPath: string | null, };
 
 export type Av1anRecoveryAction = { "action": "deleteEncode", id: string, } | { "action": "deleteChunks", id: string, } | { "action": "resumeSaved", id: string, } | { "action": "resumeNew", id: string, settings: EncodeSettings, } | { "action": "clearAll", ids: Array<string>, };
 

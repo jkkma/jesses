@@ -17,16 +17,10 @@ const probeAdvice = /Consider increasing the value for the 'analyzeduration'/;
  * not probe, followed by advice to probe longer. Both are expected and only
  * bury real messages, so the shown logs leave them out; job log files keep them.
  */
-export function withoutAttachmentProbeNoise(lines: readonly string[]): string[] {
-  const kept: string[] = [];
-  for (let index = 0; index < lines.length; index += 1) {
-    if (attachmentProbe.test(lines[index])) {
-      if (probeAdvice.test(lines[index + 1] ?? '')) index += 1;
-      continue;
-    }
-    kept.push(lines[index]);
-  }
-  return kept;
+export function isAttachmentProbeNoise(line: string, previousLine = ''): boolean {
+  return (
+    attachmentProbe.test(line) || (probeAdvice.test(line) && attachmentProbe.test(previousLine))
+  );
 }
 
 /** Older job snapshots can still contain tool status updates alongside diagnostics. */

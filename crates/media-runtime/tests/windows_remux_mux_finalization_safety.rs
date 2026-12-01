@@ -155,6 +155,7 @@ fn history_snapshot(
         encoder_progress: None,
         progress_seconds: Some(1.0),
         duration_seconds: Some(2.0),
+        log_start_sequence: 0,
         logs: vec!["Final container conversion started.".into()],
         error: None,
         log_path: None,

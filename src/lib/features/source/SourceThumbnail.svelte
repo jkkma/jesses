@@ -1,38 +1,76 @@
+<script module lang="ts">
+  import type { MediaFile, FramePreviewResult } from '$lib/ipc/generated';
+
+  // Limit retained PNGs across the two source panes. A fresh probe creates a
+  // new MediaFile even when a replaced file has the same path and size.
+  const thumbnails: {
+    source: MediaFile;
+    streamIndex: number;
+    position: number;
+    frame: FramePreviewResult;
+  }[] = [];
+  let revision = $state(0);
+
+  export function invalidateSourceThumbnail(path: string) {
+    for (let i = thumbnails.length - 1; i >= 0; i--) {
+      if (thumbnails[i].source.path === path) thumbnails.splice(i, 1);
+    }
+    revision++;
+  }
+</script>
+
 <script lang="ts">
   import { onDestroy, untrack } from 'svelte';
   import { isDesktop, previewFrame } from '$lib/ipc/client';
-  import type { MediaFile, FramePreviewResult } from '$lib/ipc/generated';
   let { file }: { file: MediaFile | undefined } = $props();
   let result = $state<FramePreviewResult | null>(null);
   let busy = $state(false);
   let index = $state(0);
   let controller: AbortController | undefined;
   let generation = 0;
-  let previous = '';
   const video = $derived(file?.streams.find((stream) => stream.kind === 'video'));
   async function load() {
     controller?.abort();
     const ticket = ++generation;
-    if (!file || !video || !isDesktop()) {
+    const requestedRevision = revision;
+    const source = file;
+    if (!source || !video || !isDesktop()) {
+      busy = false;
       result = null;
+      return;
+    }
+    const streamIndex = video.index;
+    const duration = video.durationSeconds ?? source.durationSeconds ?? 0;
+    const positionSeconds = Math.max(0, (duration * (index + 1)) / 5);
+    const cached = thumbnails.find(
+      (entry) =>
+        entry.source === source &&
+        entry.streamIndex === streamIndex &&
+        entry.position === positionSeconds,
+    );
+    if (cached) {
+      result = cached.frame;
+      busy = false;
       return;
     }
     const current = new AbortController();
     controller = current;
-    const duration = video.durationSeconds ?? file.durationSeconds ?? 0;
-    const positionSeconds = Math.max(0, (duration * (index + 1)) / 5);
     busy = true;
     try {
       const next = await previewFrame(
         {
-          inputPath: file.path,
-          videoStreamIndex: video.index,
+          inputPath: source.path,
+          videoStreamIndex: streamIndex,
           positionSeconds,
           displayOrientation: true,
         },
         current.signal,
       );
-      if (generation === ticket && !current.signal.aborted) result = next;
+      if (generation === ticket && requestedRevision === revision && !current.signal.aborted) {
+        result = next;
+        thumbnails.push({ source, streamIndex, position: positionSeconds, frame: next });
+        if (thumbnails.length > 8) thumbnails.shift();
+      }
     } catch {
       if (generation === ticket) result = null;
     } finally {
@@ -40,15 +78,15 @@
     }
   }
   $effect(() => {
-    const identity = `${file?.path ?? ''}\0${video?.index ?? ''}`;
-    if (identity !== previous) {
-      previous = identity;
-      untrack(() => {
-        index = 0;
-        result = null;
-        void load();
-      });
-    }
+    // Reinitialize on a new probe, including re-imports of the same path.
+    void file;
+    void video?.index;
+    void revision;
+    untrack(() => {
+      index = 0;
+      result = null;
+      void load();
+    });
   });
   onDestroy(() => {
     generation++;

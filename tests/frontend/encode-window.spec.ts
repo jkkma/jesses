@@ -14,6 +14,7 @@ const job = {
   },
   progressSeconds: 3,
   durationSeconds: 12,
+  logStartSequence: 0,
   logs: ['Encoding a test video.'],
   error: null,
   recovery: null,
@@ -427,6 +428,55 @@ test('monitor follows fresh log output until the user scrolls back', async ({ pa
   expect(await log.evaluate((el) => el.scrollTop)).toBe(0);
 });
 
+test('monitor retains unchanged log nodes during rollover and copies the displayed text', async ({
+  page,
+}) => {
+  const diagnostic = (i: number) =>
+    `[consumer] x264 [warning]: input frame ${i} --ref ${i + 1} | QP=${i + 2}`;
+  await page.addInitScript(
+    (entry) => sessionStorage.setItem('test-initial-jobs', JSON.stringify([entry])),
+    { ...job, logStartSequence: 40, logs: Array.from({ length: 150 }, (_, i) => diagnostic(i)) },
+  );
+  await installSourceEncodeFixture(page);
+  await page.goto('/?window=quick-convert');
+  const log = page.getByRole('log', { name: 'Job log' });
+  const warnings = log.locator('[data-tone="warning"]');
+  await expect(warnings).toHaveCount(150);
+  await log.evaluate((element, newLine) => {
+    const host = globalThis as any;
+    host.oldLogRows = [...element.querySelectorAll('[data-tone="warning"]')];
+    host.changedLogTextNodes = 0;
+    const mutations = new MutationObserver((records) => {
+      host.changedLogTextNodes += records.length;
+    });
+    mutations.observe(element, { subtree: true, characterData: true });
+    const current = host.__testJobs[0];
+    current.logs = [...current.logs.slice(1), newLine];
+    current.logStartSequence++;
+    host.__emitJobs();
+  }, diagnostic(150));
+  await expect(warnings.last()).toHaveText(diagnostic(150));
+  await expect(warnings.first()).toHaveText(diagnostic(1));
+  expect(
+    await log.evaluate((element) => {
+      const host = globalThis as any;
+      const rows = [...element.querySelectorAll('[data-tone="warning"]')];
+      return {
+        retained: rows.filter((row, i) => row === host.oldLogRows[i + 1]).length,
+        textChanges: host.changedLogTextNodes,
+      };
+    }),
+  ).toEqual({ retained: 149, textChanges: 0 });
+
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.getByRole('button', { name: 'Copy log' }).click();
+  await expect
+    .poll(() =>
+      page.evaluate(async () => (await navigator.clipboard.readText()).replace(/\r\n/g, '\n')),
+    )
+    .toBe(await log.textContent());
+});
+
 for (const viewport of [
   { width: 360, height: 640 },
   { width: 600, height: 400 },
@@ -476,11 +526,13 @@ test('monitor queued Cancel uses cancel_queued_jobs and warns when the job alrea
   );
   await installSourceEncodeFixture(page);
   await page.goto('/?window=quick-convert');
+  const cancel = page.getByRole('button', { name: 'Cancel job', exact: true });
+  await expect(cancel).toBeVisible();
   await page.evaluate(() => {
     const host = globalThis as any;
     host.__testJobs[0].state = 'running';
   });
-  await page.getByRole('button', { name: 'Cancel job', exact: true }).click();
+  await cancel.click();
   await expect
     .poll(() =>
       page.evaluate(() => (globalThis as any).__sourceCalls.map((call: any) => call.command)),

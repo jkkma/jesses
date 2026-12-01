@@ -77,12 +77,10 @@
 
   function handleTrackKeys(event: KeyboardEvent) {
     if (!tracks.length) return;
-    if ((event.target as HTMLElement | null)?.tagName === 'INPUT') return;
-    const current = tracks.findIndex((row) => key(row) === (selectedRow ? selected : tabStopKey));
-    if (
-      event.key === ' ' &&
-      (event.target as HTMLElement | null)?.classList.contains('track-option')
-    ) {
+    const target = event.target as HTMLElement | null;
+    const focusedKey = target?.closest<HTMLElement>('.track-row')?.dataset.trackKey;
+    const current = tracks.findIndex((row) => key(row) === (focusedKey ?? tabStopKey));
+    if (event.key === ' ' && target?.classList.contains('track-option')) {
       event.preventDefault();
       if (!blocked && current >= 0) toggle(tracks[current]);
       return;
@@ -99,7 +97,8 @@
             : Math.max(0, current <= 0 ? 0 : current - 1);
     selected = key(tracks[next]);
     void tick().then(() => {
-      rowsEl?.querySelectorAll<HTMLButtonElement>('.track-option')[next]?.focus();
+      const control = blocked ? '.track-option' : '.track-check input';
+      rowsEl?.querySelectorAll<HTMLElement>(control)[next]?.focus();
     });
   }
 
@@ -391,13 +390,14 @@
         <div
           class="track-row"
           role="row"
+          data-track-key={key(row)}
           aria-selected={selected === key(row)}
           class:selected={selected === key(row)}
         >
           <span role="gridcell" class="track-check">
             <input
               type="checkbox"
-              tabindex="-1"
+              tabindex={!blocked && tabStopKey === key(row) ? 0 : -1}
               aria-label={`Include ${display(row)}`}
               checked={row.included}
               disabled={blocked}
@@ -408,7 +408,7 @@
             <button
               type="button"
               class="track-option"
-              tabindex={tabStopKey === key(row) ? 0 : -1}
+              tabindex={blocked && tabStopKey === key(row) ? 0 : -1}
               onclick={() => (selected = key(row))}
             >
               {display(row)}

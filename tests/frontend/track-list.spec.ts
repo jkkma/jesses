@@ -158,21 +158,27 @@ test('Track List supports single-tab-stop keyboard navigation, Space toggle, and
   const lastRow = rows.last();
   const lastOption = options.last();
   await expect(lastOption).toContainText('· second.mkv');
-  await expect(grid.locator('.track-option[tabindex="0"]')).toHaveCount(1);
-  await options.first().focus();
+  const checkboxes = grid.getByRole('checkbox', { name: /^Include / });
+  await expect(grid.locator('[tabindex="0"]')).toHaveCount(1);
+  await expect(checkboxes.first()).toHaveAttribute('tabindex', '0');
+  await checkboxes.first().focus();
   await page.keyboard.press('End');
-  await expect(lastOption).toBeFocused();
+  const lastCheckbox = checkboxes.last();
+  await expect(lastCheckbox).toHaveAccessibleName(/Include .*second\.mkv/);
+  await expect(lastCheckbox).toBeFocused();
   await expect(lastRow).toHaveAttribute('aria-selected', 'true');
-  const lastCheckbox = tracks.getByRole('checkbox').last();
   await expect(lastCheckbox).not.toBeChecked();
   await page.keyboard.press(' ');
   await expect(lastCheckbox).toBeChecked();
+  await expect(lastCheckbox).toBeFocused();
   await expect(tracks.getByLabel('Default Audio').locator('option').nth(0)).toContainText(
     '· input.mkv',
   );
   await expect(tracks.getByLabel('Default Subtitles').locator('option').nth(1)).toContainText(
     '· input.mkv',
   );
+  await checkboxes.first().click();
+  await expect(lastRow).toHaveAttribute('aria-selected', 'true');
 });
 
 test('Track List disambiguates duplicate basenames across directories', async ({ page }) => {

@@ -6480,6 +6480,16 @@
     inset: auto 0 0;
     border-bottom: 2px solid var(--primary-foreground);
   }
+  @media (forced-colors: active) {
+    .tabs button[aria-selected='true'],
+    .tabs button[aria-selected='true']:hover {
+      background: ButtonFace;
+      color: ButtonText;
+    }
+    .tabs button[aria-selected='true']::after {
+      border-bottom-color: Highlight;
+    }
+  }
   .crop-preview-empty {
     width: 100%;
     height: 150px;
@@ -6596,7 +6606,7 @@
   }
   .form {
     display: grid;
-    grid-template-columns: minmax(88px, 105px) minmax(0, 1fr);
+    grid-template-columns: minmax(88px, 6.5625rem) minmax(0, 1fr);
     align-items: center;
     gap: 5px 8px;
     font-size: 0.8125rem;
@@ -6665,7 +6675,7 @@
       grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
     }
     .form {
-      grid-template-columns: minmax(84px, 98px) minmax(0, 1fr);
+      grid-template-columns: minmax(84px, 6.125rem) minmax(0, 1fr);
     }
     .video-columns > .form:nth-child(3) {
       grid-column: 1 / -1;

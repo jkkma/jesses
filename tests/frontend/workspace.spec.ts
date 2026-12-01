@@ -18,11 +18,11 @@ test('Ctrl+O opens the desktop source picker and the persistent log records the 
   page,
 }) => {
   await installSourceEncodeFixture(page);
+  const log = page.getByRole('log', { name: 'Recent activity' });
+  await expect(log).toContainText('jesses desktop workspace ready.');
   await page.keyboard.press('Control+o');
   await expect(page.getByRole('option', { name: /input.mkv/ })).toBeVisible();
-  await expect(page.getByRole('log', { name: 'Recent activity' })).toContainText(
-    'Imported input.mkv',
-  );
+  await expect(log).toContainText('Imported input.mkv');
   expect(
     await page.evaluate(
       () =>

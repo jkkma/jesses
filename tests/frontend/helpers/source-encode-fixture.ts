@@ -708,4 +708,5 @@ export async function installSourceEncodeFixture(page: Page) {
     };
   }, source);
   await page.goto('/');
+  await page.waitForFunction(() => Boolean((globalThis as any).__jobChannel));
 }

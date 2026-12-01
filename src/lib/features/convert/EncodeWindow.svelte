@@ -10,9 +10,9 @@
   import DiscardProgressDialog from '$lib/components/shared/DiscardProgressDialog.svelte';
   import { displayPaths, errorMessage, fileName, formatBytes } from '$lib/components/shared/format';
   import {
+    isAttachmentProbeNoise,
     isEncoderProgressLine,
     liveJobProgress,
-    withoutAttachmentProbeNoise,
   } from '$lib/components/shared/job-progress';
   import {
     ProgressEstimator,
@@ -80,38 +80,51 @@
     return () => clearInterval(timer);
   });
   const progress = $derived(current ? liveJobProgress(current, estimate) : null);
-  const logText = $derived(
-    current
-      ? displayPaths(
-          [
-            `Source: ${current.request.inputPath}`,
-            `Output: ${current.request.outputPath}`,
-            current.encodeSettings ? encodeSummary(current.encodeSettings) : '',
-            '',
-            ...withoutAttachmentProbeNoise(current.logs).filter(
-              (line) => !isEncoderProgressLine(line),
-            ),
-          ].join('\n'),
-        )
-      : 'Waiting for a Quick Convert job…',
-  );
+  const logLines = $derived.by(() => {
+    const job = current;
+    if (!job) return [{ key: 'waiting', text: 'Waiting for a Quick Convert job…' }];
+    const jobId = job.id;
+    const header = [
+      `Source: ${job.request.inputPath}`,
+      `Output: ${job.request.outputPath}`,
+      job.encodeSettings ? encodeSummary(job.encodeSettings) : '',
+      '',
+    ];
+    const lines: { key: string; text: string }[] = [];
+    function addLines(key: string, text: string) {
+      displayPaths(text)
+        .split('\n')
+        .forEach((line, index) => {
+          lines.push({ key: `${jobId}:${key}:${index}`, text: line });
+        });
+    }
+    header.forEach((line, index) => addLines(`header:${index}`, line));
+    const startSequence = job.logStartSequence ?? 0;
+    job.logs.forEach((line, index, logs) => {
+      if (!isAttachmentProbeNoise(line, logs[index - 1]) && !isEncoderProgressLine(line))
+        addLines(`log:${startSequence + index}`, line);
+    });
+    return lines;
+  });
+  const logText = $derived(logLines.map((line) => line.text).join('\n'));
   let highlightedCache = new Map<string, HighlightedLogLine>();
-  function highlightLogLines(text: string) {
+  const highlightedLog = $derived.by(() => {
     const nextCache = new Map<string, HighlightedLogLine>();
-    const lines = text.split('\n').map((line) => {
-      let parsed = highlightedCache.get(line) ?? nextCache.get(line);
-      if (!parsed) parsed = highlightLogLine(line);
-      nextCache.set(line, parsed);
-      return parsed;
+    const lines = logLines.map(({ key, text }) => {
+      let parsed = highlightedCache.get(text) ?? nextCache.get(text);
+      if (!parsed) parsed = highlightLogLine(text);
+      nextCache.set(text, parsed);
+      return { key, ...parsed };
     });
     highlightedCache = nextCache;
     return lines;
-  }
-  const highlightedLog = $derived(highlightLogLines(logText));
+  });
+  const lastLogKey = $derived(logLines.at(-1)?.key);
   $effect(() => {
     const id = current?.id;
-    const text = logText;
-    if (!logElement || !text) return;
+    void logText;
+    void lastLogKey;
+    if (!logElement) return;
     if (id !== logJobId) {
       logJobId = id;
       followLog = true;
@@ -236,11 +249,13 @@
     onscroll={() => {
       if (logElement)
         followLog = logElement.scrollHeight - logElement.scrollTop - logElement.clientHeight < 24;
-    }}>{#each highlightedLog as line, index}<span class="log-line" data-tone={line.tone}
+    }}>{#each highlightedLog as line, index (line.key)}{index > 0 ? '\n' : ''}<span
+        class="log-line"
+        data-tone={line.tone}
         >{#each line.tokens as token}<span class="log-token" data-kind={token.kind}
             >{token.text}</span
           >{/each}</span
-      >{index < highlightedLog.length - 1 ? '\n' : ''}{/each}</pre>
+      >{/each}</pre>
   <section class="progress-area" aria-label="Encoding status">
     {#if connectionError}
       <p class="error" role="alert">Could not connect to job progress: {connectionError}</p>

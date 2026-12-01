@@ -31,8 +31,17 @@ async function setJobs(page: Page, jobs: unknown[]) {
 }
 
 // The title-bar button, Alt+F4 and the taskbar all send the same request.
-const requestClose = (page: Page) =>
-  page.evaluate(() => (globalThis as any).__emitEvent('tauri://close-requested'));
+async function requestClose(page: Page) {
+  const event = 'tauri://close-requested';
+  await page.waitForFunction(
+    (name) =>
+      (globalThis as any).__sourceCalls.some(
+        (call: any) => call.command === 'plugin:event|listen' && call.payload.event === name,
+      ),
+    event,
+  );
+  await page.evaluate((name) => (globalThis as any).__emitEvent(name), event);
+}
 
 test('closing with no jobs stops nothing and closes at once', async ({ page }) => {
   await installSourceEncodeFixture(page);

@@ -7,7 +7,7 @@
   import type { GeneralPreferences, ResetOnNewFilePreferences } from '$lib/ipc/generated';
   const isWindows = /Windows/i.test(navigator.userAgent);
   const desktop = isDesktop();
-  let { onreset }: { onreset: () => void } = $props();
+  let { onreset }: { onreset: () => Promise<void> } = $props();
   const defaultReset: ResetOnNewFilePreferences = {
     trim: true,
     frameRate: false,
@@ -250,9 +250,14 @@
         .join(', ') || 'None'}
     </span><button type="button" onclick={openReset} disabled={!ready}> Configure… </button><button
       type="button"
-      onclick={() => {
-        onreset();
-        resetNotice = 'Reset selected settings in Quick Convert and AV1AN.';
+      onclick={async () => {
+        try {
+          await onreset();
+          resetNotice = 'Reset selected settings in Quick Convert and AV1AN.';
+        } catch (cause) {
+          resetNotice = '';
+          error = errorMessage(cause);
+        }
       }}
     >
       Reset Now

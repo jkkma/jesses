@@ -25,9 +25,9 @@
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
 
   async function copyCommand() {
-    if (await copyTextWithFeedback(value)) {
-      copied = true;
-      clearTimeout(copyTimer);
+    copied = await copyTextWithFeedback(value);
+    clearTimeout(copyTimer);
+    if (copied) {
       copyTimer = setTimeout(() => {
         copied = false;
       }, 2000);

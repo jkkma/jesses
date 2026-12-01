@@ -148,14 +148,14 @@ impl History {
         // summary, even after 100 verbose jobs.
         for job in &mut jobs {
             job.encoder_progress = None;
-            job.logs = job
-                .logs
-                .iter()
-                .rev()
-                .take(30)
-                .rev()
-                .map(|line| line.chars().take(500).collect())
-                .collect();
+            let discarded = job.logs.len().saturating_sub(30);
+            job.log_start_sequence = job.log_start_sequence.saturating_add(discarded as u64);
+            job.logs.drain(..discarded);
+            for line in &mut job.logs {
+                if let Some((end, _)) = line.char_indices().nth(500) {
+                    line.truncate(end);
+                }
+            }
         }
         let bytes =
             serde_json::to_vec(&Record { version: 1, jobs }).map_err(|e| error(&self.path, e))?;
@@ -195,6 +195,48 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jobs::{MAX_LOG_LINES, append_log};
+
+    #[tokio::test]
+    async fn job_log_sequence_survives_rollover_and_history_compaction() {
+        let path = std::env::temp_dir().join(format!(
+            "jesses-history-log-{}-{}",
+            std::process::id(),
+            NEXT_WRITE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut job: JobSnapshot = serde_json::from_value(serde_json::json!({
+            "id": "saved", "state": "stopped", "logs": ["legacy"],
+            "request": {"inputPath": "a.mkv", "outputPath": "b.mkv", "streamIndices": []}
+        }))
+        .unwrap();
+        assert_eq!(job.log_start_sequence, 0);
+        for _ in 0..MAX_LOG_LINES + 7 {
+            append_log(&mut job, "duplicate diagnostic".into());
+        }
+        assert_eq!(job.logs.len(), MAX_LOG_LINES);
+        assert_eq!(job.log_start_sequence, 8);
+        let next_sequence = job.log_start_sequence + job.logs.len() as u64;
+
+        let (history, _) = History::open(path.clone()).await.unwrap();
+        history.save(vec![job]).await.unwrap();
+        drop(history);
+        let (history, mut jobs) = History::open(path.clone()).await.unwrap();
+        let mut restored = jobs.pop().unwrap();
+        assert_eq!(restored.logs, vec!["duplicate diagnostic"; 30]);
+        assert_eq!(
+            restored.log_start_sequence + restored.logs.len() as u64,
+            next_sequence
+        );
+        append_log(&mut restored, "first line since restart".into());
+        assert_eq!(
+            restored.log_start_sequence + restored.logs.len() as u64,
+            next_sequence + 1
+        );
+        drop(history);
+        fs::remove_file(path.join("jobs.json")).unwrap();
+        fs::remove_file(path.join("jobs.lock")).unwrap();
+        fs::remove_dir(path).unwrap();
+    }
 
     #[tokio::test]
     async fn full_grain_queue_survives_history_restart() {
@@ -240,6 +282,7 @@ mod tests {
                 encoder_progress: None,
                 progress_seconds: None,
                 duration_seconds: None,
+                log_start_sequence: 0,
                 logs: vec![],
                 error: None,
                 log_path: None,
@@ -364,6 +407,7 @@ mod tests {
                 encoder_progress: None,
                 progress_seconds: None,
                 duration_seconds: None,
+                log_start_sequence: 0,
                 logs: vec![],
                 error: None,
                 log_path: None,

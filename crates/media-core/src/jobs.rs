@@ -781,6 +781,10 @@ pub struct JobSnapshot {
     pub encoder_progress: Option<EncoderProgress>,
     pub progress_seconds: Option<f64>,
     pub duration_seconds: Option<f64>,
+    /// Sequence of the first retained line, including after history is compacted.
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub log_start_sequence: u64,
     pub logs: Vec<String>,
     pub error: Option<AppError>,
     pub log_path: Option<String>,
@@ -806,6 +810,7 @@ mod tests {
         assert_eq!(snapshot.mux_request, None);
         assert_eq!(snapshot.input_size_bytes, None);
         assert_eq!(snapshot.output_size_bytes, None);
+        assert_eq!(snapshot.log_start_sequence, 0);
         assert!(
             serde_json::to_value(&snapshot)
                 .unwrap()

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, untrack } from 'svelte';
   import { batchRunId } from '$lib/source-workspace';
+  import { invalidateSourceThumbnail } from '$lib/features/source/SourceThumbnail.svelte';
   import SourceDialog from '$lib/components/shared/SourceDialog.svelte';
   import SharedCutDialog from '$lib/components/shared/SharedCutDialog.svelte';
   import {
@@ -655,12 +656,12 @@
       success: 'Copied sample encode results.',
       fail: 'Could not copy sample results.',
     });
+    ladderCopied = copied;
+    clearTimeout(ladderCopyTimer);
     if (!copied) {
       onlog('Could not copy sample results: Clipboard access was denied.', true);
       return;
     }
-    ladderCopied = true;
-    clearTimeout(ladderCopyTimer);
     ladderCopyTimer = setTimeout(() => {
       ladderCopied = false;
     }, 2000);
@@ -1280,6 +1281,8 @@
             mark(entry.id, 'skipped', note);
         }
         function recordOutput(result: UtilityResult, request: UtilityRequest) {
+          if (request.kind === 'colorMetadataTransfer' && request.request.inPlace)
+            invalidateSourceThumbnail(request.request.inputPath);
           // Report only completed native measurements on the source's routes.
           let bytes: string | undefined, outputPath: string | undefined;
           if (

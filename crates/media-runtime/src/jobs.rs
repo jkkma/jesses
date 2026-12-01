@@ -178,6 +178,12 @@ pub struct JobManager {
     queue_changed: Arc<Notify>,
 }
 
+pub struct CompletionJob {
+    pub id: String,
+    pub state: JobState,
+    pub output_path: String,
+}
+
 fn canceled() -> AppError {
     AppError::new(
         "JOB_CANCELED",
@@ -807,6 +813,7 @@ impl JobManager {
                 encoder_progress: None,
                 progress_seconds: None,
                 duration_seconds: None,
+                log_start_sequence: 0,
                 logs: vec!["Media job admitted with an atomic batch.".into()],
                 error: None,
                 log_path: Some(log_path.to_string_lossy().into_owned()),
@@ -994,6 +1001,7 @@ impl JobManager {
             encoder_progress: None,
             progress_seconds: None,
             duration_seconds: None,
+            log_start_sequence: 0,
             logs: vec!["Media job queued.".into()],
             error: None,
             log_path: Some(log_path.to_string_lossy().into_owned()),
@@ -1170,6 +1178,34 @@ impl JobManager {
             .iter()
             .rev()
             .map(|e| e.snapshot.clone())
+            .collect()
+    }
+
+    /// Subscription ticks only need an owned snapshot when a job changed.
+    pub async fn list_jobs_if_changed(
+        &self,
+        previous: Option<&[JobSnapshot]>,
+    ) -> Option<Vec<JobSnapshot>> {
+        let state = self.state.lock().await;
+        let snapshots = state.entries.iter().rev().map(|entry| &entry.snapshot);
+        if previous.is_some_and(|previous| snapshots.clone().eq(previous)) {
+            return None;
+        }
+        Some(snapshots.cloned().collect())
+    }
+
+    pub async fn list_jobs_for_completion(&self) -> Vec<CompletionJob> {
+        self.state
+            .lock()
+            .await
+            .entries
+            .iter()
+            .rev()
+            .map(|entry| CompletionJob {
+                id: entry.snapshot.id.clone(),
+                state: entry.snapshot.state,
+                output_path: entry.snapshot.request.output_path.clone(),
+            })
             .collect()
     }
 
@@ -2287,6 +2323,7 @@ fn append_log(snapshot: &mut JobSnapshot, line: String) {
     }
     if snapshot.logs.len() >= MAX_LOG_LINES {
         snapshot.logs.remove(0);
+        snapshot.log_start_sequence = snapshot.log_start_sequence.saturating_add(1);
     }
     snapshot.logs.push(line.chars().take(2000).collect());
 }
@@ -2805,6 +2842,53 @@ pub(crate) fn validate_imported_settings(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn job_log_subscription_detects_identical_tail_rollover_and_progress() {
+        let manager = JobManager::new(PathBuf::new());
+        let initial = manager.list_jobs_if_changed(None).await.unwrap();
+        assert!(initial.is_empty());
+        assert!(manager.list_jobs_if_changed(Some(&initial)).await.is_none());
+
+        let mut snapshot: JobSnapshot = serde_json::from_value(serde_json::json!({
+            "id": "active", "state": "running", "logs": [],
+            "request": {"inputPath": "a.mkv", "outputPath": "b.mkv", "streamIndices": []}
+        }))
+        .unwrap();
+        snapshot.logs = vec!["repeated warning".into(); MAX_LOG_LINES];
+        let (cancel, _) = watch::channel(false);
+        manager.state.lock().await.entries.push(Entry {
+            command_review: None,
+            pause: Default::default(),
+            phase_before_pause: None,
+            snapshot,
+            cancel,
+            task: None,
+        });
+        let before = manager.list_jobs_if_changed(Some(&initial)).await.unwrap();
+        manager
+            .change("active", |snapshot| {
+                append_log(snapshot, "repeated warning".into());
+            })
+            .await;
+        let rolled = manager.list_jobs_if_changed(Some(&before)).await.unwrap();
+        assert_eq!(rolled[0].logs, before[0].logs);
+        assert_eq!(
+            rolled[0].log_start_sequence,
+            before[0].log_start_sequence + 1
+        );
+        assert!(manager.list_jobs_if_changed(Some(&rolled)).await.is_none());
+
+        manager
+            .change("active", |snapshot| snapshot.progress_seconds = Some(2.0))
+            .await;
+        let progressed = manager.list_jobs_if_changed(Some(&rolled)).await.unwrap();
+        assert_eq!(progressed[0].progress_seconds, Some(2.0));
+        assert_eq!(
+            progressed[0].log_start_sequence,
+            rolled[0].log_start_sequence
+        );
+    }
+
     #[test]
     fn probe_args_count_packets_only_when_asked() {
         let counted = probe_args(true);
@@ -3148,6 +3232,7 @@ mod tests {
                     encoder_progress: None,
                     progress_seconds: Some(1.0),
                     duration_seconds: Some(5.0),
+                    log_start_sequence: 0,
                     logs: vec!["Started with saved settings".into()],
                     error: None,
                     log_path: None,

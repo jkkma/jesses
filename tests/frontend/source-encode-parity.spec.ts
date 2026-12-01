@@ -10,7 +10,7 @@ test('source tabs, defaults and conditional options follow each encoding view', 
 }) => {
   await page.getByRole('button', { name: 'Quick Convert', exact: true }).click();
   const quick = page.getByRole('region', { name: 'Quick Convert', exact: true });
-  await expect(quick.getByRole('tab').allTextContents()).resolves.toEqual([
+  await expect(quick.getByRole('tab')).toHaveText([
     'Video',
     'Audio',
     'Subtitles',
@@ -29,7 +29,7 @@ test('source tabs, defaults and conditional options follow each encoding view', 
   await expect(quick.getByRole('alert')).toContainText('requires a loaded audio track');
   await page.getByRole('button', { name: 'AV1AN', exact: true }).click();
   const av1an = page.getByRole('region', { name: 'AV1AN', exact: true });
-  await expect(av1an.getByRole('tab').allTextContents()).resolves.toEqual([
+  await expect(av1an.getByRole('tab')).toHaveText([
     'Video',
     'Audio & Tracks',
     'AV1AN Options',
@@ -727,6 +727,7 @@ test('source codec menu runs the SVT-AV1-HDR build with 10-bit output', async ({
 test('source menus and codec-dependent options match the CPU-only user scope', async ({ page }) => {
   await page.getByRole('button', { name: 'Quick Convert', exact: true }).click();
   const q = page.getByRole('region', { name: 'Quick Convert', exact: true });
+  await expect(q.getByLabel('Codec', { exact: true })).toBeVisible();
   const options = async (label: string) =>
     q.getByLabel(label, { exact: true }).locator('option').allTextContents();
   expect(await options('Codec')).toEqual([
@@ -873,11 +874,7 @@ test('source menus and codec-dependent options match the CPU-only user scope', a
   ]);
   await page.getByRole('button', { name: 'AV1AN', exact: true }).click();
   const a = page.getByRole('region', { name: 'AV1AN', exact: true });
-  expect(await a.getByLabel('Container').locator('option').allTextContents()).toEqual([
-    'MKV',
-    'WEBM',
-    'MP4',
-  ]);
+  await expect(a.getByLabel('Container').locator('option')).toHaveText(['MKV', 'WEBM', 'MP4']);
   expect(await a.getByLabel('Encoder').locator('option').allTextContents()).toEqual([
     'AV1 (AOM)',
     'AV1 (SVT-AV1)',
@@ -961,6 +958,7 @@ test('decimal target, numeric channels, normalization and retained MOV_TEXT burn
 test('AV1AN source-specific codec defaults, options and fixed-image controls', async ({ page }) => {
   await page.getByRole('button', { name: 'AV1AN', exact: true }).click();
   const a = page.getByRole('region', { name: 'AV1AN', exact: true });
+  await expect(a.getByLabel('Quality Mode', { exact: true })).toBeVisible();
   const list = async (label: string) =>
     a.getByLabel(label, { exact: true }).locator('option').allTextContents();
   expect(await list('Quality Mode')).toEqual([

@@ -241,7 +241,7 @@ async fn set_completion_options(
     monitor: State<'_, completion::CompletionMonitor>,
 ) -> Result<media_core::CompletionStatus, AppError> {
     let _admission = monitor.admit_work().await?;
-    monitor.configure(options, &jobs.manager.list_jobs().await)
+    monitor.configure(options, &jobs.manager.list_jobs_for_completion().await)
 }
 #[tauri::command]
 fn get_completion_status(
@@ -721,10 +721,9 @@ async fn subscribe_jobs(
     let manager = Arc::clone(&jobs.manager);
     let active = jobs.subscriptions.start(window.label());
     tauri::async_runtime::spawn(async move {
-        let mut previous = None;
+        let mut previous: Option<Vec<JobSnapshot>> = None;
         while active.load(Ordering::SeqCst) {
-            let snapshot = manager.list_jobs().await;
-            if previous.as_ref() != Some(&snapshot) {
+            if let Some(snapshot) = manager.list_jobs_if_changed(previous.as_deref()).await {
                 if channel.send(snapshot.clone()).is_err() {
                     break;
                 }

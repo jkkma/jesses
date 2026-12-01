@@ -1,7 +1,6 @@
 //! Session-only finish actions. Only a queue observed completing successfully can arm a countdown.
-use media_core::{
-    AppError, CompletionOptions, CompletionStatus, FinishAction, JobSnapshot, JobState,
-};
+use media_core::{AppError, CompletionOptions, CompletionStatus, FinishAction, JobState};
+use media_runtime::CompletionJob;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Mutex,
@@ -29,7 +28,7 @@ impl Monitor {
     fn configure(
         &mut self,
         options: CompletionOptions,
-        jobs: &[JobSnapshot],
+        jobs: &[CompletionJob],
     ) -> Result<(), AppError> {
         let armed: BTreeSet<_> = jobs
             .iter()
@@ -67,7 +66,7 @@ impl Monitor {
     }
     fn tick(
         &mut self,
-        jobs: &[JobSnapshot],
+        jobs: &[CompletionJob],
         other_work: bool,
         now: Instant,
     ) -> (Vec<String>, FinishAction) {
@@ -87,7 +86,7 @@ impl Monitor {
                     } else {
                         "Failed"
                     },
-                    std::path::Path::new(&j.request.output_path)
+                    std::path::Path::new(&j.output_path)
                         .file_name()
                         .unwrap_or_default()
                         .to_string_lossy()
@@ -139,7 +138,7 @@ impl Monitor {
     fn claim(
         &mut self,
         generation: u64,
-        jobs: &[JobSnapshot],
+        jobs: &[CompletionJob],
         other_work: bool,
         now: Instant,
         dispatch: impl FnOnce(FinishAction) -> Result<(), String>,
@@ -182,7 +181,7 @@ impl CompletionMonitor {
     pub fn configure(
         &self,
         options: CompletionOptions,
-        jobs: &[JobSnapshot],
+        jobs: &[CompletionJob],
     ) -> Result<CompletionStatus, AppError> {
         let mut m = self.state.lock().unwrap_or_else(|e| e.into_inner());
         m.configure(options, jobs)?;
@@ -209,7 +208,11 @@ pub fn start(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_millis(500)).await;
-            let jobs = app.state::<super::Jobs>().manager.list_jobs().await;
+            let jobs = app
+                .state::<super::Jobs>()
+                .manager
+                .list_jobs_for_completion()
+                .await;
             let monitor = app.state::<CompletionMonitor>();
             let (notices, action, generation) = {
                 let mut state = monitor.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -240,7 +243,11 @@ pub fn start(app: tauri::AppHandle) {
             if *admission {
                 continue;
             }
-            let fresh_jobs = app.state::<super::Jobs>().manager.list_jobs().await;
+            let fresh_jobs = app
+                .state::<super::Jobs>()
+                .manager
+                .list_jobs_for_completion()
+                .await;
             let mut shutdown_child = None;
             let committed = monitor
                 .state
@@ -325,8 +332,12 @@ fn shutdown() -> Result<std::process::Child, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn job(state: JobState) -> JobSnapshot {
-        serde_json::from_value(serde_json::json!({"id":"a","state":state,"request":{"inputPath":"a.mkv","outputPath":"b.mkv","streamIndices":[0]},"progressSeconds":null,"durationSeconds":null,"logs":[],"error":null})).unwrap()
+    fn job(state: JobState) -> CompletionJob {
+        CompletionJob {
+            id: "a".into(),
+            state,
+            output_path: "b.mkv".into(),
+        }
     }
     #[test]
     fn fast_new_failure_disarms_and_notifications_are_emitted_once() {

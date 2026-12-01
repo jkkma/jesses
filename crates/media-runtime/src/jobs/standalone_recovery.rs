@@ -1621,6 +1621,7 @@ mod tests {
                 encoder_progress: None,
                 progress_seconds: None,
                 duration_seconds: None,
+                log_start_sequence: 0,
                 logs: vec![],
                 error: None,
                 log_path: None,

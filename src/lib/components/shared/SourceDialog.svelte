@@ -104,6 +104,7 @@
       <button type="button" aria-label="Close" onclick={onclose}>×</button>
     </header>
     <div class="body">{@render children()}</div>
+    <span class="copy-status visually-hidden" role="status" data-copy-status></span>
   </dialog>
 {/if}
 
@@ -172,5 +173,10 @@
   }
   .body {
     padding: 14px;
+  }
+  .copy-status {
+    display: block;
+    margin: 0 14px 14px;
+    color: var(--destructive);
   }
 </style>

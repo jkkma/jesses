@@ -68,6 +68,8 @@
   const sortId = `${uid}-sort-menu`;
 
   let rowsEl = $state<HTMLDivElement>();
+  let modeSelect = $state<HTMLSelectElement>();
+  let addButton = $state<HTMLButtonElement>();
   let helpTrigger = $state<HTMLButtonElement>();
   let helpOpen = $state(false);
   let recentTrigger = $state<HTMLButtonElement>();
@@ -109,10 +111,25 @@
     } else onselect([file.id]);
   }
 
+  async function removeFiles() {
+    const focusedIndex = Math.max(
+      0,
+      files.findIndex((file) => file.id === tabStop?.id),
+    );
+    const survives = (file: MediaFile) => !selectedIds.includes(file.id);
+    const next =
+      files.slice(focusedIndex).find(survives) ?? files.slice(0, focusedIndex).findLast(survives);
+    onremove();
+    await tick();
+    const nextIndex = files.findIndex((file) => file.id === next?.id);
+    const row = rowsEl?.querySelectorAll<HTMLButtonElement>('[role="option"]')[nextIndex];
+    (row ?? (addButton?.disabled ? modeSelect : addButton))?.focus();
+  }
+
   function handleListKeys(event: KeyboardEvent) {
     if (event.key === 'Delete' && selectedIds.length && !importing) {
       event.preventDefault();
-      onremove();
+      void removeFiles();
       return;
     }
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
@@ -148,6 +165,7 @@
   <div class="mode-line">
     <label>
       Mode <select
+        bind:this={modeSelect}
         value={mode}
         onchange={(event) => onmode(event.currentTarget.value as FileListMode)}
       >
@@ -264,7 +282,7 @@
           : ''
       }`}
     </span>
-    <button type="button" onclick={onadd} disabled={!desktop || importing}>
+    <button type="button" bind:this={addButton} onclick={onadd} disabled={!desktop || importing}>
       Add Files…
     </button><button type="button" onclick={onfolder} disabled={!desktop || importing}>
       Add Image Sequence…
@@ -358,7 +376,11 @@
       disabled={singleSelectedIndex < 0 || singleSelectedIndex >= files.length - 1}
     >
       ▼
-    </button><button type="button" onclick={onremove} disabled={!selectedIds.length || importing}>
+    </button><button
+      type="button"
+      onclick={removeFiles}
+      disabled={!selectedIds.length || importing}
+    >
       Remove
     </button>
   </div>

@@ -26,20 +26,17 @@
     TaskView,
     WorkspaceAction,
   } from '$lib/source-workspace';
-  import QuickConvert from '$lib/features/convert/QuickConvert.svelte';
-  import Av1an from '$lib/features/av1an/Av1an.svelte';
   import { canKeepProgressOnStop, canStopJob, terminalJob } from '$lib/components/shared/job-state';
   import {
+    isAttachmentProbeNoise,
     isEncoderProgressLine,
     liveJobProgress,
-    withoutAttachmentProbeNoise,
   } from '$lib/components/shared/job-progress';
   import {
     ProgressEstimator,
     type ProgressEstimate,
   } from '$lib/components/shared/progress-estimate';
   import ToolsPanel from '$lib/features/tools/ToolsPanel.svelte';
-  import SourceUtilities from '$lib/features/utilities/SourceUtilities.svelte';
   import SavedJobs from '$lib/features/utilities/SavedJobs.svelte';
   import { encoderChoices, encoderOptions } from '$lib/components/shared/encoder-options';
   import {
@@ -110,6 +107,25 @@
   const desktop = isDesktop();
   const sampleId = 'jesses-synthetic-preview';
   let view = $state<View>('files');
+  let QuickConvert =
+    $state.raw<typeof import('$lib/features/convert/QuickConvert.svelte').default>();
+  let Av1an = $state.raw<typeof import('$lib/features/av1an/Av1an.svelte').default>();
+  let SourceUtilities =
+    $state.raw<typeof import('$lib/features/utilities/SourceUtilities.svelte').default>();
+  let workflowError = $state<Partial<Record<TaskView, string>>>({});
+  async function loadWorkflow(tab: TaskView) {
+    try {
+      if (tab === 'convert' && !QuickConvert)
+        QuickConvert = (await import('$lib/features/convert/QuickConvert.svelte')).default;
+      if (tab === 'av1an' && !Av1an)
+        Av1an = (await import('$lib/features/av1an/Av1an.svelte')).default;
+      if (tab === 'utilities' && !SourceUtilities)
+        SourceUtilities = (await import('$lib/features/utilities/SourceUtilities.svelte')).default;
+      delete workflowError[tab];
+    } catch (error) {
+      workflowError[tab] = errorMessage(error);
+    }
+  }
   let toolsPanelElement = $state<HTMLElement>();
   async function openToolsSettings() {
     view = 'tools';
@@ -130,7 +146,6 @@
     if (!uiStateReady) return;
     try {
       localStorage.setItem('jesses.active-view', view);
-      localStorage.setItem('jesses.log-panel-height', String(logHeight));
     } catch {
       /* UI state is optional. */
     }
@@ -268,6 +283,22 @@
   let completionGeneration = 0;
   const mainSource = $derived(files.find((file) => file.id === mainSourceId));
   const taskSource = $derived(fileMode === 'batch' ? files[0] : mainSource);
+  $effect(() => {
+    if (view === 'convert' || view === 'av1an' || view === 'utilities') void loadWorkflow(view);
+    // File List uses the last encoder's naming settings for its batch example.
+    if (view === 'files' && fileMode === 'batch' && files.length && lastTaskTab !== 'utilities')
+      void loadWorkflow(lastTaskTab);
+  });
+  async function resetEncoderSettings() {
+    await Promise.all([loadWorkflow('convert'), loadWorkflow('av1an')]);
+    await tick();
+    if (!workspaceActions.convert?.reset || !workspaceActions.av1an?.reset)
+      throw new Error(
+        workflowError.convert || workflowError.av1an || 'Encoder settings are unavailable.',
+      );
+    workspaceActions.convert.reset();
+    workspaceActions.av1an.reset();
+  }
   const batchExample = $derived.by(() => {
     const first = files[0];
     if (!first) return 'Load a file to see an example.';
@@ -521,6 +552,14 @@
       }),
     );
   }
+  function persistLogHeight() {
+    try {
+      localStorage.setItem('jesses.log-panel-height', String(logHeight));
+      localStorage.setItem('jesses.log-height-user-adjusted', 'true');
+    } catch {
+      /* UI state is optional. */
+    }
+  }
   function resizeLog(event: PointerEvent) {
     if (event.button !== 0) return;
     (event.currentTarget as HTMLElement | null)?.setPointerCapture?.(event.pointerId);
@@ -528,15 +567,11 @@
     const height =
       document.querySelector('.log-entries')?.getBoundingClientRect().height ?? logHeight;
     logUserAdjusted = true;
-    try {
-      localStorage.setItem('jesses.log-height-user-adjusted', 'true');
-    } catch {
-      /* Optional UI state. */
-    }
     function move(next: PointerEvent) {
       logHeight = Math.max(64, Math.min(400, height - (next.clientY - startY)));
     }
     function finish() {
+      persistLogHeight();
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', finish);
       window.removeEventListener('pointercancel', finish);
@@ -881,35 +916,40 @@
   // as they arrive, then the final error. Encoder progress lines are left to
   // the progress bar, and jobs already present when the pane connects are not
   // replayed.
-  const jobLogCursors = new Map<string, { last: string | undefined; finished: boolean }>();
+  const jobLogCursors = new Map<string, { nextSequence: number; finished: boolean }>();
   let jobLogsPrimed = false;
   function mirrorJobLogs(snapshot: JobSnapshot[]) {
     for (const job of snapshot) {
       const lines = job.logs ?? [];
+      const startSequence = job.logStartSequence ?? 0;
+      const nextSequence = startSequence + lines.length;
       const finished = terminalJob(job.state);
       const cursor = jobLogCursors.get(job.id);
       if (!cursor && !jobLogsPrimed) {
-        jobLogCursors.set(job.id, { last: lines.at(-1), finished });
+        jobLogCursors.set(job.id, { nextSequence, finished });
         continue;
       }
-      // A finished job stays quiet, unless Resume started it again.
-      if (cursor?.finished && finished) continue;
-      // Job logs are a bounded window; continue after the last line already
-      // shown, or show the whole window when it has moved past that line.
-      const seen = cursor?.last === undefined ? -1 : lines.lastIndexOf(cursor.last);
+      // A rollover can leave a gap. Start with the oldest line still available.
+      const firstUnseen = Math.max(0, (cursor?.nextSequence ?? startSequence) - startSequence);
       const failed = finished && (job.state === 'failed' || job.state === 'interrupted');
       const message = failed ? job.error?.message : undefined;
-      for (const line of withoutAttachmentProbeNoise(lines.slice(seen + 1)))
-        if (!isEncoderProgressLine(line) && line !== message)
+      for (let index = firstUnseen; index < lines.length; index++) {
+        const line = lines[index];
+        if (
+          line !== message &&
+          !isAttachmentProbeNoise(line, lines[index - 1]) &&
+          !isEncoderProgressLine(line)
+        )
           addLog(line, /\b(?:error|failed)\b/i.test(line) ? 'error' : 'info');
-      if (failed) {
+      }
+      if (failed && !cursor?.finished) {
         if (message) addLog(message, 'error');
         addLog(
           `Did not finish${job.error?.code ? ` (${job.error.code})` : ''}.${job.logPath ? ` Job log: ${job.logPath}` : ''}`,
           'error',
         );
       }
-      jobLogCursors.set(job.id, { last: lines.at(-1), finished });
+      jobLogCursors.set(job.id, { nextSequence, finished });
     }
     jobLogsPrimed = true;
   }
@@ -1652,8 +1692,14 @@
   let shiftHeld = false;
   function handleKeydown(event: KeyboardEvent) {
     shiftHeld = event.shiftKey;
-    if (desktop && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'o') {
+    if (
+      desktop &&
+      !event.defaultPrevented &&
+      (event.ctrlKey || event.metaKey) &&
+      event.key.toLowerCase() === 'o'
+    ) {
       event.preventDefault();
+      if (closing || document.querySelector('dialog:modal')) return;
       void addFiles();
     }
   }
@@ -1691,6 +1737,8 @@
       let readingCompletion = false;
       async function refreshCompletion() {
         if (readingCompletion || updatingShutdown) return;
+        if (completionStatus?.options.finishAction === 'none' && !completionStatus.options.notify)
+          return;
         const generation = completionGeneration;
         readingCompletion = true;
         try {
@@ -1876,7 +1924,11 @@
           onclick={() => {
             view = tab.id;
             if (tab.id === 'convert' || tab.id === 'av1an') lastTaskTab = tab.id;
-            else if (tab.id === 'utilities' && workspaceActions.utilities?.label !== 'Run')
+            else if (
+              tab.id === 'utilities' &&
+              workspaceActions.utilities &&
+              workspaceActions.utilities.label !== 'Run'
+            )
               lastTaskTab = 'utilities';
           }}
         >
@@ -1936,12 +1988,7 @@
           onextract={extractSelectedAttachment}
         />
       {:else if view === 'tools'}
-        <SourceSettings
-          onreset={() => {
-            workspaceActions.convert?.reset?.();
-            workspaceActions.av1an?.reset?.();
-          }}
-        />
+        <SourceSettings onreset={resetEncoderSettings} />
         <section bind:this={historySection} aria-label="Job history">
           <SavedJobs
             {jobs}
@@ -1966,86 +2013,106 @@
           {jobsError}
           <button type="button" onclick={connectJobs} disabled={jobsConnecting}>Reconnect</button>
         </p>{/if}
+      {#if (view === 'convert' || view === 'av1an' || view === 'utilities') && workflowError[view]}
+        <p role="alert">
+          Could not load this workflow: {workflowError[view]}
+          <button
+            type="button"
+            onclick={() => {
+              if (view === 'convert' || view === 'av1an' || view === 'utilities')
+                void loadWorkflow(view);
+            }}
+          >
+            Retry
+          </button>
+        </p>
+      {/if}
       <div hidden={view !== 'convert'}>
-        <QuickConvert
-          visible={view === 'convert'}
-          onbatchfolder={openOutputFolderSettings}
-          {files}
-          file={taskSource}
-          {tools}
-          {toolsRevision}
-          {toolsLoading}
-          {jobs}
-          tracks={trackSelection}
-          {fileMode}
-          {batchNameTemplate}
-          sourcePreferences={preferences.value.general}
-          onlog={(message) => addLog(message)}
-          registerAction={registerWorkspaceAction}
-          onbatchqueue={queueBatch}
-          onbatchstatus={reportBatchStatuses}
-          onreviewjob={acceptReviewedJob}
-          ontracklist={() => {
-            lastActionStatus = 'Canceled.';
-            view = 'tracks';
-          }}
-          isShiftHeld={() => shiftHeld}
-          connected={jobsConnected}
-          onfiles={() => (view = 'files')}
-          onaddfiles={() => addFiles(true)}
-          addingFiles={importing}
-          ondraftchange={() => {
-            workspaceMutationRevision++;
-          }}
-          onstart={submitEncode}
-          onqueue={queueEncode}
-        />
+        {#if QuickConvert}
+          <QuickConvert
+            visible={view === 'convert'}
+            onbatchfolder={openOutputFolderSettings}
+            {files}
+            file={taskSource}
+            {tools}
+            {toolsRevision}
+            {toolsLoading}
+            {jobs}
+            tracks={trackSelection}
+            {fileMode}
+            {batchNameTemplate}
+            sourcePreferences={preferences.value.general}
+            onlog={(message) => addLog(message)}
+            registerAction={registerWorkspaceAction}
+            onbatchqueue={queueBatch}
+            onbatchstatus={reportBatchStatuses}
+            onreviewjob={acceptReviewedJob}
+            ontracklist={() => {
+              lastActionStatus = 'Canceled.';
+              view = 'tracks';
+            }}
+            isShiftHeld={() => shiftHeld}
+            connected={jobsConnected}
+            onfiles={() => (view = 'files')}
+            onaddfiles={() => addFiles(true)}
+            addingFiles={importing}
+            ondraftchange={() => {
+              workspaceMutationRevision++;
+            }}
+            onstart={submitEncode}
+            onqueue={queueEncode}
+          />
+        {/if}
       </div>
       <div hidden={view !== 'av1an'}>
-        <Av1an
-          visible={view === 'av1an'}
-          onbatchfolder={openOutputFolderSettings}
-          {files}
-          file={taskSource}
-          {tools}
-          {toolsRevision}
-          {toolsLoading}
-          {jobs}
-          tracks={trackSelection}
-          {fileMode}
-          {batchNameTemplate}
-          sourcePreferences={preferences.value.general}
-          onlog={(message) => addLog(message)}
-          registerAction={registerWorkspaceAction}
-          onbatchqueue={queueBatch}
-          onbatchstatus={reportBatchStatuses}
-          onreviewjob={acceptReviewedJob}
-          isShiftHeld={() => shiftHeld}
-          onrecoverysource={activateRecoverySource}
-          ontracklist={() => (view = 'tracks')}
-          onrecoveryjobs={acceptRecoveryJobs}
-          connected={jobsConnected}
-          onfiles={() => (view = 'files')}
-          onaddfiles={() => addFiles(true)}
-          addingFiles={importing}
-          ondraftchange={() => {
-            workspaceMutationRevision++;
-          }}
-          onstart={submitEncode}
-          onqueue={queueEncode}
-        />
+        {#if Av1an}
+          <Av1an
+            visible={view === 'av1an'}
+            onbatchfolder={openOutputFolderSettings}
+            {files}
+            file={taskSource}
+            {tools}
+            {toolsRevision}
+            {toolsLoading}
+            {jobs}
+            tracks={trackSelection}
+            {fileMode}
+            {batchNameTemplate}
+            sourcePreferences={preferences.value.general}
+            onlog={(message) => addLog(message)}
+            registerAction={registerWorkspaceAction}
+            onbatchqueue={queueBatch}
+            onbatchstatus={reportBatchStatuses}
+            onreviewjob={acceptReviewedJob}
+            isShiftHeld={() => shiftHeld}
+            onrecoverysource={activateRecoverySource}
+            ontracklist={() => (view = 'tracks')}
+            onrecoveryjobs={acceptRecoveryJobs}
+            connected={jobsConnected}
+            onfiles={() => (view = 'files')}
+            onaddfiles={() => addFiles(true)}
+            addingFiles={importing}
+            ondraftchange={() => {
+              workspaceMutationRevision++;
+            }}
+            onstart={submitEncode}
+            onqueue={queueEncode}
+          />
+        {/if}
       </div>
       <div hidden={view !== 'utilities'}>
-        <SourceUtilities
-          {files}
-          file={taskSource}
-          tracks={trackSelection}
-          {fileMode}
-          registerAction={registerWorkspaceAction}
-          onbatchstatus={(statuses, runId, begin) => reportBatchStatuses(runId, statuses, begin)}
-          onlog={(message, error) => addLog(message, error ? 'error' : 'info')}
-          onswitchtomux={() => changeFileMode('mux')}
-        />
+        {#if SourceUtilities}
+          <SourceUtilities
+            {files}
+            file={taskSource}
+            tracks={trackSelection}
+            {fileMode}
+            registerAction={registerWorkspaceAction}
+            onbatchstatus={(statuses, runId, begin) => reportBatchStatuses(runId, statuses, begin)}
+            onlog={(message, error) => addLog(message, error ? 'error' : 'info')}
+            onswitchtomux={() => changeFileMode('mux')}
+          />
+        {/if}
       </div>
     </main>
   </div>
@@ -2062,28 +2129,12 @@
     onpointerdown={resizeLog}
     onkeydown={(event) => {
       const base = logUserAdjusted ? logHeight : renderedLogHeight;
-      if (event.key === 'ArrowUp') {
-        event.preventDefault();
-        const next = Math.min(400, Math.max(64, base + 10));
-        logUserAdjusted = true;
-        try {
-          localStorage.setItem('jesses.log-height-user-adjusted', 'true');
-        } catch {
-          /* Optional UI state. */
-        }
-        logHeight = next;
-      } else if (event.key === 'ArrowDown') {
-        event.preventDefault();
-        if (base <= 64) return;
-        const next = Math.max(64, base - 10);
-        logUserAdjusted = true;
-        try {
-          localStorage.setItem('jesses.log-height-user-adjusted', 'true');
-        } catch {
-          /* Optional UI state. */
-        }
-        logHeight = next;
-      }
+      if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+      event.preventDefault();
+      if (event.key === 'ArrowDown' && base <= 64) return;
+      logUserAdjusted = true;
+      logHeight = Math.max(64, Math.min(400, base + (event.key === 'ArrowUp' ? 10 : -10)));
+      persistLogHeight();
     }}
   ></div>
   <section class="log-panel expanded" aria-label="Activity log">
@@ -2113,10 +2164,12 @@
         </button>
       </div>
     </div>
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex (The scrollable activity log needs keyboard access.) -->
     <div
       id="activity-log"
       class="log-entries"
       role="log"
+      tabindex="0"
       aria-label="Recent activity"
       aria-live="polite"
       style:height={`${logHeight}px`}
@@ -2766,6 +2819,40 @@
   .status-bar .run-button:hover:not(:disabled) {
     background: var(--jesses-primary-hover);
     color: var(--primary-foreground);
+  }
+  @media (forced-colors: active) {
+    .workspace-nav button.active,
+    .status-bar .run-button,
+    .status-bar .run-button:hover:not(:disabled) {
+      background: ButtonFace;
+      color: ButtonText;
+    }
+    .status-bar .run-button {
+      border: 1px solid ButtonBorder;
+    }
+    .status-bar .run-button:disabled {
+      border-color: GrayText;
+      color: GrayText;
+      opacity: 1;
+    }
+    .log-splitter {
+      background: none;
+      border-block-start: 1px solid CanvasText;
+    }
+    .status-bar progress {
+      forced-color-adjust: none;
+      background: Canvas;
+      border: 1px solid CanvasText;
+    }
+    .status-bar progress::-webkit-progress-bar {
+      background: Canvas;
+    }
+    .status-bar progress::-webkit-progress-value {
+      background: CanvasText;
+    }
+    .status-bar progress::-moz-progress-bar {
+      background: CanvasText;
+    }
   }
   .run-blocked-banner {
     display: flex;
