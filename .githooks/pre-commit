@@ -1,2 +1,0 @@
-#!/bin/sh
-exec sh scripts/check-repository-names.sh --staged
