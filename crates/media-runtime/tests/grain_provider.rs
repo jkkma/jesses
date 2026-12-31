@@ -166,6 +166,7 @@ async fn packaged_provider_measures_padded_decoder_strides_at_eight_and_ten_bits
                 output_table_path: output.to_string_lossy().into_owned(),
                 denoise_strength: 4,
                 denoised_output_path: Some(reference.to_string_lossy().into_owned()),
+                sample_count: None,
             }),
             cancel.clone(),
         )

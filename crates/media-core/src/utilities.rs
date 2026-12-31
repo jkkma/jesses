@@ -146,6 +146,10 @@ pub enum GrainRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         denoised_output_path: Option<String>,
+        /// Seek to this many one-second clips instead of measuring every frame.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        sample_count: Option<u16>,
     },
     Measure {
         source_path: String,

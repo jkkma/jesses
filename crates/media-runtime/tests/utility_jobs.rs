@@ -875,6 +875,7 @@ async fn fork_presets_kept_ladder_samples_and_source_grain_measurement() {
                 output_table_path: path(&table),
                 denoise_strength: 4,
                 denoised_output_path: keep.then(|| path(&denoised)),
+                sample_count: None,
             }),
             cancel.clone(),
         )

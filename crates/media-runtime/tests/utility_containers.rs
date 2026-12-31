@@ -8,6 +8,341 @@ use std::{
 };
 use tokio::sync::watch;
 
+#[tokio::test]
+#[ignore = "requires the source-pinned grain provider and real FFmpeg/FFprobe"]
+async fn sampled_grain_measures_seeked_pairs_and_applies_a_fractional_full_timeline() {
+    use media_core::UtilityResult;
+
+    let fixture = Fixture::new();
+    let input = fixture.0.join("fractional [error].mkv");
+    let output = fixture.0.join("sampled.tbl");
+    let path = |item: &Path| item.to_string_lossy().into_owned();
+    let (owner, cancel) = watch::channel(false);
+    let mut options = args(&[
+        "-v",
+        "error",
+        "-nostdin",
+        "-n",
+        "-filter_threads",
+        "1",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x96:rate=24000/1001:duration=40,noise=alls=10:allf=t+u",
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc=r=16000:cl=mono:d=48",
+        "-c:v",
+        "libx264",
+        "-threads",
+        "2",
+        "-g",
+        "36",
+        "-keyint_min",
+        "36",
+        "-sc_threshold",
+        "0",
+        "-crf",
+        "14",
+        "-c:a",
+        "aac",
+        "-avoid_negative_ts",
+        "disabled",
+    ]);
+    options.push(input.as_os_str().to_owned());
+    command("ffmpeg", options).await;
+    let original = std::fs::read(&input).unwrap();
+    let stream_doc = document(&input).await;
+    assert_eq!(
+        stream_doc["streams"][0]["tags"]["DURATION"],
+        "00:00:40.040000000"
+    );
+    assert!(
+        stream_doc["streams"][1]["tags"]["DURATION"]
+            .as_str()
+            .unwrap()
+            .starts_with("00:00:48.")
+    );
+    let request = |source: &Path, table: &Path, sample_count, keep| {
+        UtilityRequest::Grain(GrainRequest::MeasureSource {
+            source_path: path(source),
+            output_table_path: path(table),
+            denoise_strength: 4,
+            denoised_output_path: keep,
+            sample_count,
+        })
+    };
+
+    let start = std::time::Instant::now();
+    let full_table = fixture.0.join("full.tbl");
+    media_runtime::run_utility(request(&input, &full_table, None, None), cancel.clone())
+        .await
+        .unwrap();
+    let full_elapsed = start.elapsed();
+
+    let start = std::time::Instant::now();
+    let measured =
+        media_runtime::run_utility(request(&input, &output, Some(8), None), cancel.clone())
+            .await
+            .unwrap();
+    let sampled_elapsed = start.elapsed();
+    let UtilityResult::GrainTable(result) = measured else {
+        panic!("expected grain table")
+    };
+    eprintln!(
+        "Full: {full_elapsed:?}, sampled: {sampled_elapsed:?}. {} {:?}",
+        result.message, result.diagnostics
+    );
+    assert!(
+        result
+            .message
+            .contains("Measured 192 of 960 frames (20.0%)")
+    );
+    let source_decodes: usize = result.diagnostics[0]
+        .split(": ")
+        .nth(1)
+        .unwrap()
+        .trim_end_matches('.')
+        .parse()
+        .unwrap();
+    assert!(source_decodes < 480);
+    let io: Vec<u64> = result.diagnostics[1]
+        .split_ascii_whitespace()
+        .filter_map(|word| word.parse().ok())
+        .collect();
+    let [scan_bytes, seek_bytes] = io.as_slice() else {
+        panic!("missing source read counts")
+    };
+    assert!(*scan_bytes >= original.len() as u64);
+    assert!(*seek_bytes > 0 && *seek_bytes < original.len() as u64);
+    let table = media_runtime::read_av1an_grain_table(path(&output)).unwrap();
+    let ranges = |table: &str| {
+        table
+            .lines()
+            .filter_map(|line| line.strip_prefix("E "))
+            .map(|line| {
+                let range = line
+                    .split_ascii_whitespace()
+                    .take(2)
+                    .map(|value| value.parse::<u64>().unwrap())
+                    .collect::<Vec<_>>();
+                (range[0], range[1])
+            })
+            .collect::<Vec<_>>()
+    };
+    let source_ranges = ranges(&table);
+    assert_eq!(source_ranges.len(), 8);
+    assert_eq!(source_ranges[0].0, 0);
+    assert_eq!(source_ranges.last().unwrap().1, 400_400_000);
+    assert!(source_ranges.windows(2).all(|pair| pair[0].1 == pair[1].0));
+
+    let av1 = fixture.0.join("matching.ivf");
+    let mut options = args(&["-v", "error", "-nostdin", "-n", "-threads", "2", "-i"]);
+    options.push(input.as_os_str().to_owned());
+    options.extend(args(&[
+        "-map",
+        "0:v:0",
+        "-c:v",
+        "libaom-av1",
+        "-cpu-used",
+        "8",
+        "-threads",
+        "2",
+        "-lag-in-frames",
+        "0",
+        "-crf",
+        "30",
+        "-b:v",
+        "0",
+    ]));
+    options.push(av1.as_os_str().to_owned());
+    command("ffmpeg", options).await;
+    let grained = fixture.0.join("grained.ivf");
+    media_runtime::run_utility(
+        UtilityRequest::Grain(GrainRequest::Apply {
+            input_path: path(&av1),
+            output_path: path(&grained),
+            source: GrainSource::Table {
+                table_path: path(&output),
+            },
+        }),
+        cancel.clone(),
+    )
+    .await
+    .unwrap();
+    let readback = fixture.0.join("readback.tbl");
+    media_runtime::run_utility(
+        UtilityRequest::Grain(GrainRequest::Extract {
+            input_path: path(&grained),
+            output_table_path: path(&readback),
+        }),
+        cancel.clone(),
+    )
+    .await
+    .unwrap();
+    let extracted = media_runtime::read_av1an_grain_table(path(&readback)).unwrap();
+    let exposed = ranges(&extracted);
+    assert_eq!(exposed.len(), 8);
+    assert_eq!(exposed[0].0, 0);
+    assert!(exposed.last().unwrap().1 >= 400_400_000);
+    let models = |table: &str| {
+        table
+            .lines()
+            .skip(1)
+            .filter(|line| !line.starts_with("E "))
+            .map(|line| line.split_ascii_whitespace().collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(models(&table), models(&extracted));
+    for (index, (start, _)) in exposed.iter().enumerate() {
+        let frame = index as u64 * 120;
+        let expected = (frame * 10_000_000 * 1001).div_ceil(24000);
+        assert!(
+            start.abs_diff(expected) <= 1,
+            "readback grain model must start on frame {frame}"
+        );
+    }
+    assert_eq!(ivf_clock(&av1), ivf_clock(&grained));
+    assert_eq!(base_pixels(&av1).await, base_pixels(&grained).await);
+    assert_eq!(std::fs::read(&input).unwrap(), original);
+
+    let refused = fixture.0.join("refused.tbl");
+    for (count, keep, code) in [
+        (32, None, "UTILITY_GRAIN_SAMPLING_UNSUPPORTED"),
+        (7, None, "UTILITY_GRAIN_SAMPLING_INVALID"),
+        (
+            8,
+            Some(path(&fixture.0.join("denoised.mkv"))),
+            "UTILITY_GRAIN_SAMPLING_INVALID",
+        ),
+    ] {
+        let error = media_runtime::run_utility(
+            request(&input, &refused, Some(count), keep),
+            cancel.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, code);
+        assert!(!refused.exists());
+    }
+    let vfr = fixture.0.join("gap.mkv");
+    let mut options = args(&["-v", "error", "-nostdin", "-n", "-threads", "2", "-i"]);
+    options.push(input.as_os_str().to_owned());
+    options.extend(args(&[
+        "-vf",
+        r"select=not(eq(n\,400))",
+        "-an",
+        "-fps_mode",
+        "passthrough",
+        "-c:v",
+        "libx264",
+        "-threads",
+        "2",
+        "-preset",
+        "ultrafast",
+    ]));
+    options.push(vfr.as_os_str().to_owned());
+    command("ffmpeg", options).await;
+    let error = media_runtime::run_utility(request(&vfr, &refused, Some(8), None), cancel.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "UTILITY_GRAIN_SAMPLING_UNSUPPORTED");
+    assert!(error.message.contains("constant frame rate"));
+    assert!(!refused.exists());
+
+    let unindexed = fixture.0.join("unindexed.mkv");
+    let partial = fixture.0.join("partial.mkv");
+    let mut options = args(&["-v", "error", "-nostdin", "-n", "-threads", "2", "-i"]);
+    options.push(input.as_os_str().to_owned());
+    options.extend(args(&[
+        "-map",
+        "0:v:0",
+        "-c:v",
+        "libx264",
+        "-threads",
+        "2",
+        "-preset",
+        "ultrafast",
+        "-g",
+        "36",
+        "-bf",
+        "0",
+        "-live",
+        "1",
+        "-cluster_time_limit",
+        "1000",
+        "-metadata:s:v:0",
+        "XURATION=00:00:40.040000000",
+    ]));
+    options.push(unindexed.as_os_str().to_owned());
+    command("ffmpeg", options).await;
+    let mut bytes = std::fs::read(&unindexed).unwrap();
+    // The live muxer does not emit DURATION, so rename the same-length
+    // test tag. The truncated variant retains only complete early clusters.
+    let tag = bytes
+        .windows(8)
+        .position(|name| name == b"XURATION")
+        .unwrap();
+    bytes[tag..tag + 8].copy_from_slice(b"DURATION");
+    let cutoff = bytes[..bytes.len() * 4 / 5]
+        .windows(4)
+        .rposition(|id| id == [0x1f, 0x43, 0xb6, 0x75])
+        .unwrap();
+    assert!(cutoff > bytes.len() * 3 / 5);
+    std::fs::write(&partial, &bytes[..cutoff]).unwrap();
+    std::fs::write(&unindexed, bytes).unwrap();
+    for (video_path, error_text) in [
+        (partial, "declared frame count or duration"),
+        (unindexed, "last sample seek read"),
+    ] {
+        let video = &document(&video_path).await["streams"][0];
+        assert_eq!(video["tags"]["DURATION"], "00:00:40.040000000");
+        let error = media_runtime::run_utility(
+            request(&video_path, &refused, Some(8), None),
+            cancel.clone(),
+        )
+        .await
+        .unwrap_err();
+        eprintln!("{:?}: {}", video_path.file_name().unwrap(), error.message);
+        assert_eq!(error.code, "UTILITY_GRAIN_SAMPLING_UNSUPPORTED");
+        assert!(error.message.contains(error_text), "{}", error.message);
+        assert!(!refused.exists());
+    }
+
+    let error = media_runtime::with_utility_progress(
+        move |progress| {
+            if progress.phase == "tool" && progress.message.contains("sample") {
+                owner.send_replace(true);
+            }
+        },
+        media_runtime::run_utility(request(&input, &refused, Some(8), None), cancel),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "UTILITY_CANCELED");
+    assert!(!refused.exists());
+    assert!(!std::fs::read_dir(&fixture.0).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".jesses-")
+    }));
+    let scratch_prefix = format!("jesses-grain-sample-{}-", std::process::id());
+    assert!(
+        !std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(&scratch_prefix)
+            })
+    );
+}
+
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {

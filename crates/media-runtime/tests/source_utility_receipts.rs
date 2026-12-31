@@ -373,6 +373,7 @@ async fn grain_table_and_retained_ladder_report_measured_bytes_only() {
             output_table_path: table.to_string_lossy().into_owned(),
             denoise_strength: 4,
             denoised_output_path: Some(denoised.to_string_lossy().into_owned()),
+            sample_count: None,
         }),
         cancel.clone(),
     )
