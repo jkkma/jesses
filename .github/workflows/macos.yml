@@ -44,7 +44,6 @@ jobs:
           # keg-only, so select it explicitly instead of the reduced ffmpeg.
           echo "$(brew --prefix ffmpeg-full)/bin" >> "$GITHUB_PATH"
       - run: pnpm install --frozen-lockfile
-      - run: pnpm build
       - run: python3 scripts/test-package-macos.py
       - run: python3 scripts/test-ipc-registration.py
       - run: cargo test --workspace --locked
