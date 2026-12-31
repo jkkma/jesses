@@ -1,6 +1,10 @@
 //! One source, one spatial denoise pass, and one reusable measured grain table.
 use super::*;
 
+pub(super) fn reference_filter(strength: u8) -> String {
+    format!("hqdn3d={strength}:{}:0:0", f64::from(strength) * 0.75)
+}
+
 pub(super) fn validate_strength(source_path: &str, strength: u8) -> Result<(), AppError> {
     if !(1..=16).contains(&strength) {
         return Err(error(
@@ -60,7 +64,7 @@ pub(super) async fn measure_source(
             Some(&source.path),
         )
     })?;
-    let filter = format!("hqdn3d={}:{}:0:0", strength, f64::from(strength) * 0.75);
+    let filter = reference_filter(strength);
     checked(
         ffmpeg.clone(),
         vec![
@@ -188,7 +192,7 @@ pub(super) async fn measure_source(
         "Measured {} grain-table segments after one spatial denoise pass. The table can be reused by later encodes.",
         result.segment_count
     );
-    result.diagnostics.push(format!("Reference filter: {filter}. Temporal denoising is disabled so motion is not measured as grain."));
+    result.diagnostics.push(format!("Reference filter: {filter}. FFmpeg uses its temporal defaults for zero-valued temporal strengths."));
     result.diagnostics.push(
         if result.denoised_output_path.is_some() {
             "The verified lossless denoised video was retained at the selected new destination."

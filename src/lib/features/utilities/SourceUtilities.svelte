@@ -737,7 +737,7 @@
         ? ''
         : 'This file is not AV1, so this operation cannot run on it - the film grain it edits lives in an AV1 bitstream. Measure works on any source.';
     if (grainSampleCount)
-      return 'Sampling can miss grain changes within and between clips. Timed tables work with Film Grain Apply and standalone AOM. SVT-AV1 and parallel AV1AN require a single model.';
+      return 'Sampling can miss grain changes within and between clips. The denoiser starts at each seek with less frame history. Timed tables work with Film Grain Apply and standalone AOM. SVT-AV1 and parallel AV1AN require a single model.';
     const [numerator, denominator] = (mainVideo.frameRate ?? '').split('/').map(Number);
     const rate = denominator > 0 ? numerator / denominator : numerator;
     if (!file.durationSeconds || !rate || !mainVideo.width || !mainVideo.height)

@@ -33,6 +33,7 @@ impl Ratio {
 struct Packet {
     pts: u64,
     duration: u64,
+    position: u64,
     key: bool,
 }
 
@@ -46,6 +47,13 @@ struct SampleInput<'a> {
     path: &'a Path,
     stream: &'a ProbeStream,
     timeline: Timeline,
+}
+
+struct SamplePair {
+    original: PathBuf,
+    reference: PathBuf,
+    filtered_frames: usize,
+    read_bytes: u64,
 }
 
 impl Timeline {
@@ -123,6 +131,56 @@ impl Timeline {
         Ok(plan)
     }
 
+    fn verify_extent(&self, video: &ProbeStream) -> Result<(), &'static str> {
+        let tag = |name: &str| {
+            video
+                .tags
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+        };
+        let declared_counts = [
+            json_u64(video.nb_frames.as_ref()),
+            tag("NUMBER_OF_FRAMES").and_then(|count| count.parse().ok()),
+        ];
+        let tick_seconds = self.time_base.num as f64 / self.time_base.den as f64;
+        let declared_durations = [
+            json_u64(video.duration_ts.as_ref()).map(|ticks| ticks as f64 * tick_seconds),
+            json_number(video.duration.as_ref()),
+            tag("DURATION").and_then(crate::probe::duration_tag_seconds),
+        ];
+        let mut counts = declared_counts
+            .into_iter()
+            .flatten()
+            .filter(|&count| count > 0)
+            .peekable();
+        let mut durations = declared_durations
+            .into_iter()
+            .flatten()
+            .filter(|&duration| duration > 0.0)
+            .peekable();
+        if counts.peek().is_none() && durations.peek().is_none() {
+            return Err(
+                "The selected video declares neither a frame count nor a duration. Use Full video.",
+            );
+        }
+        // The first packet starts at zero. Allow separate rounding of the last
+        // position and duration, plus FFprobe's decimal display precision.
+        let last = self
+            .packets
+            .last()
+            .ok_or("No video packet timing was available.")?;
+        let observed = (last.pts + last.duration) as f64 * tick_seconds;
+        if counts.any(|count| count != self.packets.len() as u64)
+            || durations.any(|duration| (duration - observed).abs() > 2.0 * tick_seconds + 0.000001)
+        {
+            return Err(
+                "The packet scan does not match the selected video’s declared frame count or duration. Check for a truncated source or stale track metadata.",
+            );
+        }
+        Ok(())
+    }
+
     fn boundary(&self, frame: usize) -> u64 {
         match frame {
             0 => 0,
@@ -180,7 +238,7 @@ async fn packet_timeline(
     source: &Path,
     video: &ProbeStream,
     cancel: &watch::Receiver<bool>,
-) -> Result<Timeline, AppError> {
+) -> Result<(Timeline, u64), AppError> {
     let rate = Ratio::parse(video.avg_frame_rate.as_deref())
         .filter(|r| r.num >= 10 * r.den && r.num <= 120 * r.den)
         .ok_or_else(|| unsupported(source, "Sampling supports frame rates from 10 to 120 fps."))?;
@@ -192,12 +250,12 @@ async fn packet_timeline(
             executable: ffprobe.to_owned(),
             args: vec![
                 "-v".into(),
-                "error".into(),
+                "level+verbose".into(),
                 "-select_streams".into(),
                 video.index.to_string().into(),
                 "-show_packets".into(),
                 "-show_entries".into(),
-                "packet=pts,duration,flags".into(),
+                "packet=pts,duration,pos,flags".into(),
                 "-of".into(),
                 "compact=p=0:nk=0".into(),
                 os(source),
@@ -222,7 +280,14 @@ async fn packet_timeline(
         SupervisorError::OutputParse(detail) => unsupported(source, detail),
         other => process_error(other, Some(source)),
     })?;
-    if !output.status.success() || !output.stderr.is_empty() {
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success()
+        || diagnostics.lines().any(|line| {
+            ["[error]", "[fatal]", "[panic]"]
+                .iter()
+                .any(|level| line.contains(level))
+        })
+    {
         return Err(unsupported(
             source,
             format!(
@@ -231,7 +296,30 @@ async fn packet_timeline(
             ),
         ));
     }
-    Ok(output.value)
+    output
+        .value
+        .verify_extent(video)
+        .map_err(|reason| unsupported(source, reason))?;
+    let scan_bytes = input_read_bytes(&diagnostics).ok_or_else(|| {
+        unsupported(
+            source,
+            "FFprobe did not report verifiable source bytes read.",
+        )
+    })?;
+    Ok((output.value, scan_bytes))
+}
+
+fn input_read_bytes(diagnostics: &str) -> Option<u64> {
+    let mut counts = diagnostics.lines().filter_map(|line| {
+        if !line.starts_with("[AVIOContext @ ") {
+            return None;
+        }
+        let (_, stats) = line.split_once("Statistics: ")?;
+        let (bytes, _) = stats.split_once(" bytes read, ")?;
+        bytes.parse::<u64>().ok()
+    });
+    let bytes = counts.next()?;
+    (bytes > 0 && counts.next().is_none()).then_some(bytes)
 }
 
 fn read_packets(reader: &mut dyn Read) -> Result<Vec<Packet>, String> {
@@ -254,17 +342,23 @@ fn read_packets(reader: &mut dyn Read) -> Result<Vec<Packet>, String> {
             .trim_end()
             .split('|')
             .filter_map(|field| field.split_once('='));
-        let (mut pts, mut duration, mut flags) = (None, None, None);
+        let (mut pts, mut duration, mut position, mut flags) = (None, None, None, None);
         for (key, value) in &mut fields {
             match key {
                 "pts" => pts = value.parse::<u64>().ok(),
                 "duration" => duration = value.parse::<u64>().ok(),
+                "pos" => position = value.parse::<u64>().ok(),
                 "flags" => flags = Some(value),
                 _ => (),
             }
         }
-        let (Some(pts), Some(duration), Some(flags)) = (pts, duration, flags) else {
-            return Err("A video packet lacks a nonnegative timestamp, duration or flags.".into());
+        let (Some(pts), Some(duration), Some(position), Some(flags)) =
+            (pts, duration, position, flags)
+        else {
+            return Err(
+                "A video packet lacks a nonnegative timestamp, duration, byte position or flags."
+                    .into(),
+            );
         };
         if pts >= (1 << 50) || duration == 0 || duration >= (1 << 32) || flags.contains(['C', 'D'])
         {
@@ -275,6 +369,7 @@ fn read_packets(reader: &mut dyn Read) -> Result<Vec<Packet>, String> {
         packets.push(Packet {
             pts,
             duration,
+            position,
             key: flags.contains('K'),
         });
     }
@@ -288,7 +383,7 @@ async fn write_clip(
     scratch: &Scratch,
     cancel: &watch::Receiver<bool>,
     action: &str,
-) -> Result<(PathBuf, PathBuf, usize), AppError> {
+) -> Result<SamplePair, AppError> {
     let SampleInput {
         path: source,
         stream: video,
@@ -302,15 +397,18 @@ async fn write_clip(
     let pixel = video.pix_fmt.as_deref().unwrap_or_default();
     let frame_limit = sample.preroll + sample.end - sample.start + 12;
     let clock = format!("{}/{}", timeline.rate.den, timeline.rate.num);
+    let window = format!("trim=start_pts={pts_start}:end_pts={pts_end},settb={clock},setpts=N");
+    // Start the same reference filter on the seek preroll. Trim both
+    // branches to the same original timestamps before assigning a clip clock.
     let graph = format!(
-        "[0:v:0]trim=end_frame={frame_limit},showinfo=checksum=0,trim=start_pts={pts_start}:end_pts={pts_end},settb={clock},setpts=N,split[src][ref];[ref]{filter}[den]"
+        "[0:v:0]trim=end_frame={frame_limit},showinfo=checksum=0,split[raw][ref];[raw]{window}[src];[ref]{filter},{window}[den]"
     );
     let original = scratch.path.join("sample.nut");
     let reference = scratch.path.join("reference.nut");
     let mut args: Vec<OsString> = [
         "-hide_banner",
         "-loglevel",
-        "info",
+        "verbose",
         "-nostats",
         "-nostdin",
         "-xerror",
@@ -377,7 +475,8 @@ async fn write_clip(
     let expected_format = format!("fmt:{pixel} ");
     let mut decoded = 0;
     let mut next = sample.start;
-    for line in String::from_utf8_lossy(&output.stderr).lines() {
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
+    for line in diagnostics.lines() {
         if !line.contains("Parsed_showinfo_") {
             continue;
         }
@@ -416,7 +515,18 @@ async fn write_clip(
             "The seek did not return the complete sample within its decode window.",
         ));
     }
-    Ok((original, reference, decoded))
+    let read_bytes = input_read_bytes(&diagnostics).ok_or_else(|| {
+        unsupported(
+            source,
+            "FFmpeg did not report verifiable source bytes read.",
+        )
+    })?;
+    Ok(SamplePair {
+        original,
+        reference,
+        filtered_frames: decoded,
+        read_bytes,
+    })
 }
 
 async fn check_clip(
@@ -541,9 +651,6 @@ fn append_sample_table(
         table.push_str(line);
         table.push('\n');
     }
-    if table.len() > 262144 {
-        return Err("The sampled table exceeds the 256 KiB encode limit. Choose fewer clips.");
-    }
     Ok(())
 }
 
@@ -582,10 +689,11 @@ pub(super) async fn measure(
         &source.path,
         "Use progressive H.264, HEVC, AV1 or FFV1 in MKV or MP4 with 8- or 10-bit 4:2:0 video at least 64×64.",
     ))?;
+    let (timeline, scan_bytes) = packet_timeline(ffprobe, &source.path, video, cancel).await?;
     let input = SampleInput {
         path: &source.path,
         stream: video,
-        timeline: packet_timeline(ffprobe, &source.path, video, cancel).await?,
+        timeline,
     };
     let timeline = &input.timeline;
     let plan = timeline
@@ -598,21 +706,21 @@ pub(super) async fn measure(
         frames as u64,
     );
     let ffmpeg = tool("ffmpeg", "Sampled grain measurement").await?;
-    // Literal zeros select legacy temporal defaults in hqdn3d. Use a near-zero
-    // temporal setting and create a fresh filter for each independent clip.
-    let strength = sampling.strength;
-    let filter = format!(
-        "hqdn3d={strength}:{}:0.000001:0.000001",
-        f64::from(strength) * 0.75
-    );
-    let mut table = String::from("filmgrn1\n");
+    let filter = grain_measure::reference_filter(sampling.strength);
+    let source_size = fs::metadata(&source.path)
+        .map_err(|cause| error("FILE_UNREADABLE", cause.to_string(), Some(&source.path)))?
+        .len();
+    let mut clip_tables = Vec::with_capacity(plan.len());
     let mut decoded = 0;
-    for (index, sample) in plan.iter().enumerate() {
+    let mut seek_bytes = 0_u64;
+    // Start with the last seek. A fresh demuxer that scans to a late
+    // timestamp would read the prefix almost to this packet's position.
+    for (index, sample) in plan.iter().rev().enumerate() {
         check_cancel(cancel)?;
         source.verify()?;
         let clip = format!("grain sample {} of {}", index + 1, plan.len());
         let scratch = Scratch::create("grain-sample")?;
-        let (original, reference, clip_decoded) = write_clip(
+        let pair = write_clip(
             &ffmpeg,
             &input,
             sample,
@@ -622,8 +730,27 @@ pub(super) async fn measure(
             &format!("Seeking and denoising {clip}"),
         )
         .await?;
-        decoded += clip_decoded;
-        for clip in [&original, &reference] {
+        let sample_position = timeline.packets[sample.start].position;
+        if index == 0 && pair.read_bytes >= sample_position - sample_position / 4 {
+            return Err(unsupported(
+                &source.path,
+                format!(
+                    "The last sample seek read {} bytes before it could finish, too close to its position of {sample_position} bytes. Use an indexed source or Full video.",
+                    pair.read_bytes
+                ),
+            ));
+        }
+        seek_bytes = seek_bytes.saturating_add(pair.read_bytes);
+        if seek_bytes > source_size {
+            return Err(unsupported(
+                &source.path,
+                format!(
+                    "The sample seeks read {seek_bytes} bytes, more than the {source_size}-byte input. Choose fewer clips or Full video."
+                ),
+            ));
+        }
+        decoded += pair.filtered_frames;
+        for clip in [&pair.original, &pair.reference] {
             check_clip(
                 ffprobe,
                 clip,
@@ -639,8 +766,8 @@ pub(super) async fn measure(
             grav1synth.to_owned(),
             vec![
                 "diff".into(),
-                os(&original),
-                os(&reference),
+                os(&pair.original),
+                os(&pair.reference),
                 "--output".into(),
                 os(&measurement),
             ],
@@ -658,10 +785,23 @@ pub(super) async fn measure(
             ));
         }
         let (bytes, _) = read_grain_table(&measurement)?;
-        append_sample_table(&mut table, &bytes, timeline, sample)
+        let mut clip_table = String::new();
+        append_sample_table(&mut clip_table, &bytes, timeline, sample)
             .map_err(|reason| error("UTILITY_GRAIN_TABLE_INVALID", reason, Some(&source.path)))?;
+        clip_tables.push(clip_table);
     }
 
+    let mut table = String::from("filmgrn1\n");
+    for clip in clip_tables.iter().rev() {
+        table.push_str(clip);
+    }
+    if table.len() > 262144 {
+        return Err(error(
+            "UTILITY_GRAIN_TABLE_INVALID",
+            "The sampled table exceeds the 256 KiB encode limit. Choose fewer clips.",
+            Some(&source.path),
+        ));
+    }
     let timing = grain_table_timing(table.as_bytes())
         .map_err(|reason| error("UTILITY_GRAIN_TABLE_INVALID", reason, Some(&source.path)))?;
     let frame_count = timeline.packets.len();
@@ -711,6 +851,8 @@ pub(super) async fn measure(
         message: format!("Measured {frames} of {frame_count} frames ({coverage:.1}%) in {} clips and wrote a full-duration grain table.", plan.len()),
         diagnostics: vec![
             format!("Source frames passed to the sample filters, including seek preroll: {decoded}."),
+            format!("FFprobe packet scan read {scan_bytes} bytes. FFmpeg sample seeks read {seek_bytes} bytes of a {source_size}-byte source."),
+            "The reference filter uses the Full video settings and starts from each seek, so it has less temporal history near some clip starts.".into(),
             "Each section uses its sample's most sustained model. Grain changes can be missed within and between clips. Timed tables work with Film Grain Apply and standalone AOM.".into(),
         ],
     }))
@@ -731,6 +873,7 @@ mod tests {
                 .map(|frame| Packet {
                     pts: (frame as u64 * 1001 + 12) / 24,
                     duration: 42,
+                    position: frame as u64 * 1024,
                     key: frame % 36 == 0,
                 })
                 .collect(),
@@ -755,6 +898,34 @@ mod tests {
         assert!(film_clock(383).sample_plan(8).is_err());
         timeline.packets[367].pts += 8;
         assert!(timeline.validate().is_err());
+    }
+
+    #[test]
+    fn selected_track_extent_uses_declared_counts_and_clock_tolerance() {
+        let timeline = film_clock(578);
+        let video = |metadata| serde_json::from_value::<ProbeStream>(metadata).unwrap();
+        timeline
+            .verify_extent(&video(serde_json::json!({
+                "index": 2, "duration_ts": "24107", "duration": "24.107417",
+                "nb_frames": "578", "tags": {"DURATION": "00:00:24.107000000"}
+            })))
+            .unwrap();
+        for metadata in [
+            serde_json::json!({"index": 2}),
+            serde_json::json!({"index": 2, "duration_ts": 24107, "nb_frames": "579"}),
+            serde_json::json!({"index": 2, "nb_frames": "578", "tags": {"DURATION": "00:00:24.150000000"}}),
+        ] {
+            assert!(timeline.verify_extent(&video(metadata)).is_err());
+        }
+    }
+
+    #[test]
+    fn avio_statistics_count_one_input_and_ignore_output_writes() {
+        let input = "[AVIOContext @ 01] [verbose] Statistics: 92318 bytes read, 4 seeks";
+        let output = "[AVIOContext @ 02] Statistics: 174461 bytes written, 0 seeks, 1 writeouts";
+        assert_eq!(input_read_bytes(&format!("{output}\n{input}")), Some(92318));
+        assert_eq!(input_read_bytes(output), None);
+        assert_eq!(input_read_bytes(&format!("{input}\n{input}")), None);
     }
 
     #[test]

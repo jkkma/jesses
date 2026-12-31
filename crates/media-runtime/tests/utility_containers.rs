@@ -29,6 +29,10 @@ async fn sampled_grain_measures_seeked_pairs_and_applies_a_fractional_full_timel
         "lavfi",
         "-i",
         "testsrc2=size=160x96:rate=24000/1001:duration=40,noise=alls=10:allf=t+u",
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc=r=16000:cl=mono:d=48",
         "-c:v",
         "libx264",
         "-threads",
@@ -41,10 +45,25 @@ async fn sampled_grain_measures_seeked_pairs_and_applies_a_fractional_full_timel
         "0",
         "-crf",
         "14",
+        "-c:a",
+        "aac",
+        "-avoid_negative_ts",
+        "disabled",
     ]);
     options.push(input.as_os_str().to_owned());
     command("ffmpeg", options).await;
     let original = std::fs::read(&input).unwrap();
+    let stream_doc = document(&input).await;
+    assert_eq!(
+        stream_doc["streams"][0]["tags"]["DURATION"],
+        "00:00:40.040000000"
+    );
+    assert!(
+        stream_doc["streams"][1]["tags"]["DURATION"]
+            .as_str()
+            .unwrap()
+            .starts_with("00:00:48.")
+    );
     let request = |source: &Path, table: &Path, sample_count, keep| {
         UtilityRequest::Grain(GrainRequest::MeasureSource {
             source_path: path(source),
@@ -88,6 +107,15 @@ async fn sampled_grain_measures_seeked_pairs_and_applies_a_fractional_full_timel
         .parse()
         .unwrap();
     assert!(source_decodes < 480);
+    let io: Vec<u64> = result.diagnostics[1]
+        .split_ascii_whitespace()
+        .filter_map(|word| word.parse().ok())
+        .collect();
+    let [scan_bytes, seek_bytes] = io.as_slice() else {
+        panic!("missing source read counts")
+    };
+    assert!(*scan_bytes >= original.len() as u64);
+    assert!(*seek_bytes > 0 && *seek_bytes < original.len() as u64);
     let table = media_runtime::read_av1an_grain_table(path(&output)).unwrap();
     let ranges = |table: &str| {
         table
@@ -113,6 +141,8 @@ async fn sampled_grain_measures_seeked_pairs_and_applies_a_fractional_full_timel
     let mut options = args(&["-v", "error", "-nostdin", "-n", "-threads", "2", "-i"]);
     options.push(input.as_os_str().to_owned());
     options.extend(args(&[
+        "-map",
+        "0:v:0",
         "-c:v",
         "libaom-av1",
         "-cpu-used",
@@ -202,6 +232,7 @@ async fn sampled_grain_measures_seeked_pairs_and_applies_a_fractional_full_timel
     options.extend(args(&[
         "-vf",
         r"select=not(eq(n\,400))",
+        "-an",
         "-fps_mode",
         "passthrough",
         "-c:v",
@@ -220,6 +251,65 @@ async fn sampled_grain_measures_seeked_pairs_and_applies_a_fractional_full_timel
     assert!(error.message.contains("constant frame rate"));
     assert!(!refused.exists());
 
+    let unindexed = fixture.0.join("unindexed.mkv");
+    let partial = fixture.0.join("partial.mkv");
+    let mut options = args(&["-v", "error", "-nostdin", "-n", "-threads", "2", "-i"]);
+    options.push(input.as_os_str().to_owned());
+    options.extend(args(&[
+        "-map",
+        "0:v:0",
+        "-c:v",
+        "libx264",
+        "-threads",
+        "2",
+        "-preset",
+        "ultrafast",
+        "-g",
+        "36",
+        "-bf",
+        "0",
+        "-live",
+        "1",
+        "-cluster_time_limit",
+        "1000",
+        "-metadata:s:v:0",
+        "XURATION=00:00:40.040000000",
+    ]));
+    options.push(unindexed.as_os_str().to_owned());
+    command("ffmpeg", options).await;
+    let mut bytes = std::fs::read(&unindexed).unwrap();
+    // The live muxer does not emit DURATION, so rename the same-length
+    // test tag. The truncated variant retains only complete early clusters.
+    let tag = bytes
+        .windows(8)
+        .position(|name| name == b"XURATION")
+        .unwrap();
+    bytes[tag..tag + 8].copy_from_slice(b"DURATION");
+    let cutoff = bytes[..bytes.len() * 4 / 5]
+        .windows(4)
+        .rposition(|id| id == [0x1f, 0x43, 0xb6, 0x75])
+        .unwrap();
+    assert!(cutoff > bytes.len() * 3 / 5);
+    std::fs::write(&partial, &bytes[..cutoff]).unwrap();
+    std::fs::write(&unindexed, bytes).unwrap();
+    for (video_path, error_text) in [
+        (partial, "declared frame count or duration"),
+        (unindexed, "last sample seek read"),
+    ] {
+        let video = &document(&video_path).await["streams"][0];
+        assert_eq!(video["tags"]["DURATION"], "00:00:40.040000000");
+        let error = media_runtime::run_utility(
+            request(&video_path, &refused, Some(8), None),
+            cancel.clone(),
+        )
+        .await
+        .unwrap_err();
+        eprintln!("{:?}: {}", video_path.file_name().unwrap(), error.message);
+        assert_eq!(error.code, "UTILITY_GRAIN_SAMPLING_UNSUPPORTED");
+        assert!(error.message.contains(error_text), "{}", error.message);
+        assert!(!refused.exists());
+    }
+
     let error = media_runtime::with_utility_progress(
         move |progress| {
             if progress.phase == "tool" && progress.message.contains("sample") {
@@ -232,6 +322,25 @@ async fn sampled_grain_measures_seeked_pairs_and_applies_a_fractional_full_timel
     .unwrap_err();
     assert_eq!(error.code, "UTILITY_CANCELED");
     assert!(!refused.exists());
+    assert!(!std::fs::read_dir(&fixture.0).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".jesses-")
+    }));
+    let scratch_prefix = format!("jesses-grain-sample-{}-", std::process::id());
+    assert!(
+        !std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(&scratch_prefix)
+            })
+    );
 }
 
 struct Fixture(PathBuf);
