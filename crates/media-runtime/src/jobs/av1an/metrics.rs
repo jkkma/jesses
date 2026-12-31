@@ -231,7 +231,8 @@ pub(super) async fn select_bundled_vship(
             detail,
         }))
     };
-    let Some(frameserver) = crate::bundled_tools::av1an_runtime(av1an)
+    let Some(frameserver) = crate::bundled_tools::verify_av1an_runtime(av1an)
+        .await
         .map_err(|detail| files::error("BUNDLED_TOOL_INVALID", detail, av1an))?
     else {
         return if previous.is_some() {
@@ -248,9 +249,18 @@ pub(super) async fn select_bundled_vship(
             Ok(None)
         };
     }
-    let bytes = std::fs::read(&plugin)
-        .map_err(|error| files::error("BUNDLED_TOOL_INVALID", error.to_string(), &plugin))?;
-    let sha256 = format!("{:x}", Sha256::digest(bytes));
+    let plugin_to_hash = plugin.clone();
+    let checksum = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
+        let mut file = std::fs::File::open(plugin_to_hash)?;
+        let mut hash = Sha256::new();
+        std::io::copy(&mut file, &mut hash)?;
+        Ok(format!("{:x}", hash.finalize()))
+    })
+    .await;
+    let invalid_plugin = |detail| files::error("BUNDLED_TOOL_INVALID", detail, &plugin);
+    let sha256 = checksum
+        .map_err(|error| invalid_plugin(error.to_string()))?
+        .map_err(|error| invalid_plugin(error.to_string()))?;
     scorer_binding(previous, Some(&sha256))
         .map_err(|message| files::error("RECOVERY_INVALID", message, work))?;
     let executable = frameserver.join(if cfg!(windows) {

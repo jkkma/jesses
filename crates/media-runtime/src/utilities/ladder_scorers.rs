@@ -80,8 +80,16 @@ impl Scorer {
         }
         #[cfg(windows)]
         {
-            let av1an = tool("av1an", "VapourSynth ladder scorer discovery").await?;
-            let packaged = crate::bundled_tools::av1an_runtime(&av1an)
+            let crate::bundled_tools::Av1anWithRuntime {
+                executable: av1an,
+                frameserver,
+            } = require_utility_tool(
+                "av1an",
+                "VapourSynth ladder scorer discovery",
+                crate::discovery::find_av1an_with_runtime(),
+            )
+            .await?;
+            let packaged = frameserver
                 .map_err(|detail| scorer_error("UTILITY_SCORER_UNAVAILABLE", detail, &av1an))?;
             let bundled = packaged.is_some();
             let (cwd, plugins) = if let Some(plugins) = packaged {

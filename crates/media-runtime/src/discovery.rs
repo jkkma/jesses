@@ -8,6 +8,8 @@ use std::{
 
 use media_core::{ToolInfo, VideoEncoder};
 
+use crate::bundled_tools::{self, Av1anWithRuntime};
+
 #[derive(Clone, Copy)]
 struct ToolSpec {
     id: &'static str,
@@ -457,6 +459,40 @@ pub(crate) fn validate_video_encoder_version(
 /// A timeout cannot cancel an OS metadata call already running in the blocking
 /// pool, but a disconnected PATH directory cannot hold up the UI response.
 pub(crate) async fn find_executable(names: &[&str]) -> Result<Option<PathBuf>, String> {
+    Ok(find_tool(names, bundled_tools::find_verified)
+        .await?
+        .map(|tool| match tool {
+            ToolLocation::Bundled(path) | ToolLocation::External(path) => path,
+        }))
+}
+
+pub(crate) async fn find_av1an_with_runtime() -> Result<Option<Av1anWithRuntime>, String> {
+    match find_tool(&["av1an"], |_| bundled_tools::find_verified_av1an()).await? {
+        Some(ToolLocation::Bundled(av1an)) => Ok(Some(av1an)),
+        Some(ToolLocation::External(executable)) => {
+            let frameserver = bundled_tools::verify_av1an_runtime(&executable).await;
+            Ok(Some(Av1anWithRuntime {
+                executable,
+                frameserver,
+            }))
+        }
+        None => Ok(None),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ToolLocation<T> {
+    Bundled(T),
+    External(PathBuf),
+}
+
+async fn find_tool<T, Bundle>(
+    names: &[&str],
+    bundle: impl FnOnce(&'static str) -> Bundle + Send,
+) -> Result<Option<ToolLocation<T>>, String>
+where
+    Bundle: std::future::Future<Output = Result<Option<T>, String>> + Send,
+{
     let spec = TOOLS
         .iter()
         .find(|spec| names.iter().any(|name| spec.executables.contains(name)));
@@ -473,13 +509,14 @@ pub(crate) async fn find_executable(names: &[&str]) -> Result<Option<PathBuf>, S
                 LOCATION_TIMEOUT,
                 "Tool discovery timed out while inspecting its explicit override.",
             )
-            .await;
+            .await
+            .map(|found| found.map(ToolLocation::External));
         }
     }
     resolve_bundle_or_path(
         async {
             match spec {
-                Some(spec) => crate::bundled_tools::find_verified(spec.id).await,
+                Some(spec) => bundle(spec.id).await,
                 None => Ok(None),
             }
         },
@@ -492,14 +529,16 @@ pub(crate) async fn find_executable(names: &[&str]) -> Result<Option<PathBuf>, S
     .await
 }
 
-async fn resolve_bundle_or_path(
-    bundle: impl std::future::Future<Output = Result<Option<PathBuf>, String>>,
+async fn resolve_bundle_or_path<T>(
+    bundle: impl std::future::Future<Output = Result<Option<T>, String>>,
     find_path: impl FnOnce() -> tokio::task::JoinHandle<Result<Option<PathBuf>, String>>,
     location_timeout: Duration,
-) -> Result<Option<PathBuf>, String> {
+) -> Result<Option<ToolLocation<T>>, String> {
     match bundle.await? {
-        Some(path) => Ok(Some(path)),
-        None => location_result(find_path(), location_timeout, PATH_TIMEOUT_DETAIL).await,
+        Some(tool) => Ok(Some(ToolLocation::Bundled(tool))),
+        None => location_result(find_path(), location_timeout, PATH_TIMEOUT_DETAIL)
+            .await
+            .map(|found| found.map(ToolLocation::External)),
     }
 }
 
@@ -653,13 +692,20 @@ async fn discover(spec: ToolSpec) -> ToolInfo {
         detail: None,
     };
     let encoder = tool_encoder(spec.id);
-    let found = if let Some(encoder) = encoder {
-        find_video_encoder(encoder).await
+    let found = if spec.id == "av1an" {
+        find_av1an_with_runtime()
+            .await
+            .map(|found| found.map(|av1an| (av1an.executable, av1an.frameserver)))
     } else {
-        find_executable(spec.executables).await
+        let found = if let Some(encoder) = encoder {
+            find_video_encoder(encoder).await
+        } else {
+            find_executable(spec.executables).await
+        };
+        found.map(|found| found.map(|path| (path, Ok(None))))
     };
-    let executable = match found {
-        Ok(Some(executable)) => executable,
+    let (executable, frameserver) = match found {
+        Ok(Some(found)) => found,
         Ok(None) => {
             info.detail = Some(
                 if encoder.is_some_and(|encoder| fork_config(encoder).is_some()) {
@@ -676,26 +722,20 @@ async fn discover(spec: ToolSpec) -> ToolInfo {
         }
     };
     info.path = Some(executable.to_string_lossy().into_owned());
-    let environment = if spec.id == "av1an" {
-        match crate::bundled_tools::av1an_runtime(&executable) {
-            Ok(Some(directory)) => {
-                let mut path = directory.as_os_str().to_owned();
-                if let Some(inherited) = env::var_os("PATH") {
-                    path.push(if cfg!(windows) { ";" } else { ":" });
-                    path.push(inherited);
-                }
-                Some(crate::bundled_tools::frameserver_environment(
-                    &directory, &path,
-                ))
+    let environment = match frameserver {
+        Ok(Some(directory)) => {
+            let mut path = directory.as_os_str().to_owned();
+            if let Some(inherited) = env::var_os("PATH") {
+                path.push(if cfg!(windows) { ";" } else { ":" });
+                path.push(inherited);
             }
-            Ok(None) => None,
-            Err(detail) => {
-                info.detail = Some(detail);
-                return info;
-            }
+            Some(bundled_tools::frameserver_environment(&directory, &path))
         }
-    } else {
-        None
+        Ok(None) => None,
+        Err(detail) => {
+            info.detail = Some(detail);
+            return info;
+        }
     };
     match crate::process::run_tool_with_environment(
         &executable,
@@ -782,10 +822,10 @@ mod tests {
             Duration::ZERO,
         )
         .await;
-        assert_eq!(resolved.unwrap(), Some(bundled));
+        assert_eq!(resolved.unwrap(), Some(ToolLocation::Bundled(bundled)));
 
         let failure = resolve_bundle_or_path(
-            async { Err("corrupt bundle".into()) },
+            async { Err::<Option<PathBuf>, _>("corrupt bundle".into()) },
             || panic!("a corrupt bundle must not search PATH"),
             Duration::ZERO,
         )
@@ -794,7 +834,7 @@ mod tests {
 
         let (release, blocked) = std::sync::mpsc::channel();
         let fallback = resolve_bundle_or_path(
-            async { Ok(None) },
+            async { Ok(None::<PathBuf>) },
             || {
                 tokio::task::spawn_blocking(move || {
                     // Hold a slow location lookup until its caller observes the deadline.
