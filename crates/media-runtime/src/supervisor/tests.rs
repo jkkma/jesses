@@ -383,28 +383,36 @@ fn fake_tool() {
             }
             std::process::exit(0);
         }
-        "watchdog-chunk-output" | "watchdog-stalled-chunk" => {
+        "watchdog-chunk-output" => {
             let chunk = path.join("encode/00000.ivf");
             for _ in 1..=30 {
-                if mode == "watchdog-chunk-output" {
-                    std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&chunk)
-                        .unwrap()
-                        .write_all(&[0])
-                        .unwrap();
-                } else {
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .open(&chunk)
-                        .unwrap()
-                        .write_all(&[0; 16])
-                        .unwrap();
-                }
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&chunk)
+                    .unwrap()
+                    .write_all(&[0])
+                    .unwrap();
                 std::thread::sleep(Duration::from_millis(50));
             }
             std::process::exit(0);
+        }
+        "watchdog-stalled-chunk" => {
+            let chunk = path.join("encode/00000.ivf");
+            let rewrite = || {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&chunk)
+                    .unwrap()
+                    .write_all(&[0; 16])
+                    .unwrap();
+            };
+            rewrite();
+            std::fs::write(path.join("chunk-rewritten"), b"").unwrap();
+            loop {
+                std::thread::sleep(Duration::from_millis(50));
+                rewrite();
+            }
         }
         "watchdog-restarted-chunk" | "watchdog-recreated-chunk" => {
             let chunk = path.join("encode/00000.ivf");
@@ -851,11 +859,44 @@ async fn watchdog_stops_a_chunk_that_rewrites_the_same_size() {
     let fixture = Fixture::new("watchdog-stalled-chunk");
     std::fs::create_dir(fixture.0.join("encode")).unwrap();
     std::fs::write(fixture.0.join("encode/00000.ivf"), [0; 16]).unwrap();
-    let (_owner, cancel) = watch::channel(false);
-    let task = start_watchdog(&fixture, cancel, None);
+    let child = platform::OwnedChild::spawn_with_environment(&fixture.spec(), None).unwrap();
+    let rewritten = fixture.0.join("chunk-rewritten");
+    // Arm the deadline only after a real overwrite. The owned child guard
+    // terminates the fixture on startup failure or if the outer timeout fires.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !rewritten.is_file() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("fixture should overwrite the existing chunk");
     let pid = fixture.pid(0).await;
-    let result = task.await.unwrap();
-    assert!(matches!(result, Err(SupervisorError::InactivityTimeout)));
+    let (_owner, cancel) = watch::channel(false);
+    let (events, _blocked_consumer) = mpsc::channel(1);
+    let log = Mutex::new(RotatingLog::open(&fixture.0.join("job.log")).await.unwrap());
+    let result = tokio::time::timeout(
+        Duration::from_secs(8),
+        run_logged_child(
+            child,
+            cancel,
+            events,
+            &log,
+            RunDeadline::Inactivity {
+                limit: WATCHDOG_LIMIT,
+                progress_paths: [&fixture.0.join("done.json"), &fixture.0.join("av1an.log")],
+                chunk_directory: &fixture.0.join("encode"),
+                chunk_restarts: 1,
+            },
+            None,
+            None,
+        ),
+    )
+    .await
+    .expect("watchdog should stop the overwriting child and finish cleanup");
+    assert!(
+        matches!(result, Err(SupervisorError::InactivityTimeout)),
+        "same-size rewrites should lead to an inactivity timeout, got {result:?}"
+    );
     assert_dead(&[pid]).await;
 }
 
@@ -984,9 +1025,12 @@ async fn watchdog_ignores_pauses_and_stops_if_silent_after_resume() {
     pause.set_paused(false).unwrap();
     let result = tokio::time::timeout(Duration::from_secs(8), task)
         .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(result, Err(SupervisorError::InactivityTimeout)));
+        .expect("resumed watchdog should time out and finish cleanup")
+        .expect("resumed watchdog task should finish");
+    assert!(
+        matches!(result, Err(SupervisorError::InactivityTimeout)),
+        "silent child should time out after resuming, got {result:?}"
+    );
     assert_dead(&[pid]).await;
 }
 
