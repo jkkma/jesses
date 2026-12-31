@@ -45,6 +45,20 @@ pub(super) fn boxed<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pi
     Box::pin(make())
 }
 
+async fn encode_encoder_path(
+    encoder: VideoEncoder,
+    ffmpeg: &Path,
+    cancel: &watch::Receiver<bool>,
+    discover: impl std::future::Future<Output = Result<PathBuf, AppError>>,
+) -> Result<PathBuf, AppError> {
+    if encoder.is_ffmpeg() {
+        // Both roles use the same FFmpeg lookup, including its explicit override.
+        check_cancel(cancel)?;
+        return Ok(ffmpeg.to_owned());
+    }
+    discover.await
+}
+
 impl JobManager {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn encode(
@@ -481,7 +495,13 @@ impl JobManager {
         check_cancel(cancel)?;
         let ffmpeg = discover("ffmpeg", cancel).await?;
         let ffprobe = discover("ffprobe", cancel).await?;
-        let encoder = discover_video_encoder(settings.encoder, cancel).await?;
+        let encoder = encode_encoder_path(
+            settings.encoder,
+            &ffmpeg,
+            cancel,
+            discover_video_encoder(settings.encoder, cancel),
+        )
+        .await?;
         let mkvmerge = if matches!(
             settings.encoder,
             VideoEncoder::X265Standalone | VideoEncoder::VpxStandalone
@@ -4459,6 +4479,65 @@ fn mux_args(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ffmpeg_encoder_reuses_the_verified_path_with_one_lookup() {
+        let (_owner, cancel) = watch::channel(false);
+        let calls = std::cell::Cell::new(0);
+        let lookup = || async {
+            calls.set(calls.get() + 1);
+            Ok(PathBuf::from("verified/ffmpeg"))
+        };
+
+        for encoder in [VideoEncoder::X265, VideoEncoder::Vp9] {
+            // Previously both roles independently called the FFmpeg resolver.
+            calls.set(0);
+            let _ = lookup().await.unwrap();
+            let baseline = lookup().await.unwrap();
+            assert_eq!(calls.get(), 2);
+
+            calls.set(0);
+            let ffmpeg = lookup().await.unwrap();
+            let selected = encode_encoder_path(encoder, &ffmpeg, &cancel, lookup())
+                .await
+                .unwrap();
+            assert_eq!(selected, baseline);
+            assert_eq!(calls.get(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn encode_encoder_path_preserves_separate_provider_validation_and_cancellation() {
+        let (owner, cancel) = watch::channel(false);
+        let ffmpeg = Path::new("verified/ffmpeg");
+        let x265 = PathBuf::from("verified/x265");
+        let selected = encode_encoder_path(VideoEncoder::X265Standalone, ffmpeg, &cancel, async {
+            Ok(x265.clone())
+        })
+        .await
+        .unwrap();
+        assert_eq!(selected, x265);
+
+        let error = encode_encoder_path(VideoEncoder::VpxStandalone, ffmpeg, &cancel, async {
+            Err(AppError::new(
+                "TOOL_DISCOVERY_FAILED",
+                "corrupt bundle",
+                None,
+            ))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "TOOL_DISCOVERY_FAILED");
+        assert_eq!(error.message, "corrupt bundle");
+
+        owner.send_replace(true);
+        let canceled = encode_encoder_path(VideoEncoder::Vp9, ffmpeg, &cancel, async {
+            panic!("a canceled lookup must never discover an encoder")
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(canceled.code, "JOB_CANCELED");
+    }
 
     struct Fixture(PathBuf);
     impl Drop for Fixture {
