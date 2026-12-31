@@ -281,13 +281,7 @@ async fn packet_timeline(
         other => process_error(other, Some(source)),
     })?;
     let diagnostics = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success()
-        || diagnostics.lines().any(|line| {
-            ["[error]", "[fatal]", "[panic]"]
-                .iter()
-                .any(|level| line.contains(level))
-        })
-    {
+    if !output.status.success() || diagnostics.lines().any(ffprobe_error_line) {
         return Err(unsupported(
             source,
             format!(
@@ -307,6 +301,19 @@ async fn packet_timeline(
         )
     })?;
     Ok((output.value, scan_bytes))
+}
+
+fn ffprobe_error_line(line: &str) -> bool {
+    // FFprobe can prefix the level with component contexts. Filenames and
+    // metadata in the message itself may also contain literal "[error]".
+    let mut rest = line.trim_start();
+    while let Some((tag, message)) = rest.strip_prefix('[').and_then(|s| s.split_once(']')) {
+        if !tag.contains(" @ ") {
+            return matches!(tag, "error" | "fatal" | "panic");
+        }
+        rest = message.trim_start();
+    }
+    false
 }
 
 fn input_read_bytes(diagnostics: &str) -> Option<u64> {
@@ -917,6 +924,22 @@ mod tests {
         ] {
             assert!(timeline.verify_extent(&video(metadata)).is_err());
         }
+    }
+
+    #[test]
+    fn ffprobe_uses_the_diagnostic_level_not_the_filename_or_metadata() {
+        assert!(!ffprobe_error_line(
+            "[info] Input #0, from 'valid [error].mkv':"
+        ));
+        assert!(!ffprobe_error_line("[info] [fatal] is part of the title"));
+        assert!(!ffprobe_error_line("[matroska @ 01] [verbose] [panic]"));
+        assert!(ffprobe_error_line("[error] Invalid data"));
+        assert!(ffprobe_error_line(
+            "[matroska,webm @ 01] [fatal] Broken packet"
+        ));
+        assert!(ffprobe_error_line(
+            "[input @ 01] [codec @ 02] [panic] Failed"
+        ));
     }
 
     #[test]

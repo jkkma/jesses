@@ -14,7 +14,7 @@ async fn sampled_grain_measures_seeked_pairs_and_applies_a_fractional_full_timel
     use media_core::UtilityResult;
 
     let fixture = Fixture::new();
-    let input = fixture.0.join("fractional.mkv");
+    let input = fixture.0.join("fractional [error].mkv");
     let output = fixture.0.join("sampled.tbl");
     let path = |item: &Path| item.to_string_lossy().into_owned();
     let (owner, cancel) = watch::channel(false);
