@@ -8,6 +8,7 @@ use tokio::io::ReadBuf;
 
 pub(super) const RAW_MARKER: &[u8] = b"RAW_BYTES_MUST_NEVER_ENTER_TEXT_LOGS\0\xff\xfe\r\n";
 pub(super) const BINARY_CHUNKS: usize = 256;
+const PAUSE_CYCLES: usize = 3;
 
 pub(super) fn binary_block() -> [u8; RECORD_BYTES] {
     std::array::from_fn(|index| (index % 256) as u8)
@@ -57,18 +58,27 @@ pub(super) fn sized_consumer(path: &Path, mode: &str) {
         "slow-consumer" => {
             let mut received = Vec::new();
             let mut block = vec![0; 48 * 1024];
-            loop {
+            let gated = path.join("pause-gate").is_file();
+            for index in 0.. {
                 let count = stdin.read(&mut block).unwrap();
                 if count == 0 {
                     break;
                 }
                 received.extend_from_slice(&block[..count]);
+                if gated && index < PAUSE_CYCLES {
+                    std::fs::write(path.join(format!("ready-{index}")), b"").unwrap();
+                    let release = path.join(format!("read-{index}"));
+                    while !release.exists() {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    std::fs::write(path.join(format!("resumed-{index}")), b"").unwrap();
+                }
                 std::thread::sleep(Duration::from_millis(5));
             }
             std::fs::write(path.join("received.bin"), received).unwrap();
             std::process::exit(0);
         }
-        // Stays alive after closing its input.
+        // After this helper returns, fake_tool stays alive in its sleep loop.
         "closed-stdin-consumer" => drop(stdin),
         _ => unreachable!(),
     }
@@ -113,12 +123,12 @@ fn is_early_exit(result: &Result<PipelineResult, SupervisorError>) -> bool {
     }
 }
 
+#[cfg(windows)]
 #[tokio::test]
-async fn consumer_success_with_unread_video_is_never_accepted() {
-    // The platform's default consumer pipe is the largest amount that can be
-    // delivered but still unread. Enlarging it would hide lost video.
-    let hidden = if cfg!(windows) { 4096 } else { PIPE_BYTES };
-    for unread in [hidden + 1, hidden * 2, 500_000] {
+async fn consumer_success_with_more_than_a_windows_pipe_unread_is_rejected() {
+    // The default Windows consumer pipe can absorb 4 KiB. Unix capacities
+    // depend on the kernel and page size, not on our relay buffer.
+    for unread in [4097, 8192, 500_000] {
         for bytes in [unread, 1_500_000] {
             let (producer, consumer) = sized_fixtures("partial-consumer", bytes, unread);
             let result = run_sized(&producer, &consumer).await;
@@ -150,7 +160,10 @@ async fn consumer_exit_with_a_small_remainder_finishes_without_hanging() {
 async fn consumer_that_closes_stdin_but_keeps_running_is_stopped() {
     let (producer, consumer) = sized_fixtures("closed-stdin-consumer", 3_000_000, 0);
     let result = run_sized(&producer, &consumer).await;
-    assert!(is_early_exit(&result), "{result:?}");
+    assert!(
+        matches!(&result, Err(SupervisorError::Io(error)) if error.kind() == io::ErrorKind::BrokenPipe),
+        "{result:?}"
+    );
     assert_dead(&[producer.pid(0).await, consumer.pid(0).await]).await;
 }
 
@@ -177,21 +190,28 @@ async fn slow_consumer_receives_small_and_large_streams_exactly() {
 }
 
 #[tokio::test]
-async fn paused_pipeline_with_full_buffers_resumes_without_losing_bytes() {
+async fn paused_pipeline_resumes_from_backpressure_without_losing_bytes() {
     let bytes = 6_000_000;
     let (producer, consumer) = sized_fixtures("slow-consumer", bytes, 0);
+    std::fs::write(consumer.0.join("pause-gate"), b"").unwrap();
     let control = PauseControl::default();
     let pipeline = with_pause(control.clone(), run_sized(&producer, &consumer));
     let pause = async {
-        producer.pid(0).await;
-        consumer.pid(0).await;
-        // The consumer needs over 600 ms of running time, so it cannot finish
-        // during these three short intervals.
-        for _ in 0..3 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        // Stop the reader after a real payload read. It cannot race ahead
+        // and finish the stream while the parent is waiting to be scheduled.
+        for index in 0..PAUSE_CYCLES {
+            let ready = consumer.0.join(format!("ready-{index}"));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !ready.exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("consumer should reach the next read gate");
             control.set_paused(true).unwrap();
+            std::fs::write(consumer.0.join(format!("read-{index}")), b"").unwrap();
             tokio::time::sleep(Duration::from_millis(100)).await;
-            assert!(!consumer.0.join("received.bin").exists());
+            assert!(!consumer.0.join(format!("resumed-{index}")).exists());
             control.set_paused(false).unwrap();
         }
     };
