@@ -95,6 +95,24 @@ fn spawn_fixture_child(path: &Path, mode: &str) {
     let _child = command.spawn().unwrap();
 }
 
+/// Unbuffered stdin, so a fixture leaves an exact number of bytes unread.
+fn fixture_stdin_file() -> std::fs::File {
+    #[cfg(unix)]
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    #[cfg(windows)]
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+    let stdin = std::io::stdin();
+    // SAFETY: the fixture process owns its stdin and never uses it elsewhere, so
+    // dropping this file is the one close that the relay must observe.
+    #[cfg(unix)]
+    let owned = unsafe { OwnedFd::from_raw_fd(stdin.as_raw_fd()) };
+    // SAFETY: as above.
+    #[cfg(windows)]
+    let owned = unsafe { OwnedHandle::from_raw_handle(stdin.as_raw_handle()) };
+    std::fs::File::from(owned)
+}
+
 fn fixture_stdout_file() -> std::fs::File {
     #[cfg(unix)]
     use std::os::fd::AsFd;
@@ -176,7 +194,10 @@ fn fake_tool() {
                 .write_all(b"\nSTREAM_TREE_READY\n")
                 .unwrap();
         }
-        "binary-producer" => {
+        "binary-producer" | "gated-producer" => {
+            while mode == "gated-producer" && !path.join("start").exists() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             let diagnostics = std::thread::spawn(|| {
                 let mut stderr = std::io::stderr().lock();
                 for _ in 0..32 {
@@ -216,6 +237,10 @@ fn fake_tool() {
             stdout.join().unwrap();
             stderr.join().unwrap();
             std::process::exit(0);
+        }
+        "sized-producer" => pipeline::sized_producer(&path),
+        "partial-consumer" | "slow-consumer" | "closed-stdin-consumer" => {
+            pipeline::sized_consumer(&path, &mode)
         }
         "binary-relay" => {
             std::io::stderr()
