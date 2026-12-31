@@ -93,6 +93,12 @@ python scripts/build-package-av1an-qtgmc.py --destination target/package-qtgmc -
 python scripts/package-av1an-qtgmc.py --destination target/package-av1an-qtgmc --av1an-build target/package-av1an-scorers/delivery --qtgmc-build target/package-qtgmc/delivery --ffmpeg-build target/package-ffmpeg/delivery --msys-root target/package-media-compiler/msys64
 ```
 
+For a constrained local build, add `--jobs 1` or `--jobs 2` to the QTGMC
+build command. FFTW defaults to four build jobs, as used in hosted CI. The
+two plugin compiler invocations run sequentially. The merge checks that the
+delivery receipt matches the current build recipe and locks. Rebuild the QTGMC
+delivery after a recipe or lock change so the receipt covers those exact inputs.
+
 Use the resulting `target/package-av1an-qtgmc/delivery` for `--av1an-build`
 when staging. `scripts/qtgmc-windows-lock.json` pins the Python modules, native
 plugins, FFTW and their corresponding sources. FFT3DFilter links statically
