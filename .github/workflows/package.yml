@@ -213,5 +213,6 @@ jobs:
             ${{ runner.temp }}/jesses-packages/*.md
             ${{ runner.temp }}/jesses-packages/LICENSE
             ${{ runner.temp }}/jesses-packages/SHA256SUMS
+          compression-level: 0
           if-no-files-found: error
           retention-days: 14
