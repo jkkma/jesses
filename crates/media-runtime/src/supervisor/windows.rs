@@ -171,25 +171,46 @@ impl OwnedChild {
         spec: &CommandSpec,
         environment: Option<&super::ChildEnvironment>,
     ) -> io::Result<Self> {
-        Self::spawn_with_input(spec, false, None, environment, CREATE_NO_WINDOW)
+        Self::spawn_with_input(spec, false, None, environment, CREATE_NO_WINDOW, 0)
+    }
+
+    /// Spawns a pipeline producer with a stdout pipe sized for raw video.
+    ///
+    /// Only this pipe is enlarged. A write to the consumer's default-size stdin
+    /// completes once all but its last 4 KiB is read, which is how the relay
+    /// notices an encoder that exits early. A large stdin pipe would hide that
+    /// loss, and `FlushFileBuffers` succeeds if the reader has already closed.
+    pub(super) fn spawn_producer(
+        spec: &CommandSpec,
+        environment: Option<&super::ChildEnvironment>,
+    ) -> io::Result<Self> {
+        let stdout_bytes = super::RELAY_BYTES as u32;
+        Self::spawn_with_input(
+            spec,
+            false,
+            None,
+            environment,
+            CREATE_NO_WINDOW,
+            stdout_bytes,
+        )
     }
 
     pub(super) fn spawn_with_stdin(spec: &CommandSpec) -> io::Result<Self> {
-        Self::spawn_with_input(spec, true, None, None, CREATE_NO_WINDOW)
+        Self::spawn_with_input(spec, true, None, None, CREATE_NO_WINDOW, 0)
     }
 
     pub(super) fn spawn_with_stdin_to_file(
         spec: &CommandSpec,
         output: std::fs::File,
     ) -> io::Result<Self> {
-        Self::spawn_with_input(spec, true, Some(output), None, CREATE_NO_WINDOW)
+        Self::spawn_with_input(spec, true, Some(output), None, CREATE_NO_WINDOW, 0)
     }
 
     pub(super) fn spawn_presenter(
         spec: &CommandSpec,
         environment: &super::ChildEnvironment,
     ) -> io::Result<Self> {
-        Self::spawn_with_input(spec, true, None, Some(environment), CREATE_NEW_CONSOLE)
+        Self::spawn_with_input(spec, true, None, Some(environment), CREATE_NEW_CONSOLE, 0)
     }
 
     pub(super) fn spawn_terminal(
@@ -215,6 +236,7 @@ impl OwnedChild {
         output: Option<std::fs::File>,
         changes: Option<&super::ChildEnvironment>,
         flags: u32,
+        stdout_bytes: u32,
     ) -> io::Result<Self> {
         let (stdout_read, stdout_write) = if let Some(file) = output {
             // A seekable duplicate preserves the original ownership/share mode;
@@ -233,7 +255,7 @@ impl OwnedChild {
             })?;
             (None, owned(duplicate)?)
         } else {
-            let (read, write) = pipe()?;
+            let (read, write) = pipe_with_capacity(stdout_bytes)?;
             (Some(read), write)
         };
         let (stderr_read, stderr_write) = pipe()?;
@@ -599,13 +621,18 @@ fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
 }
 
 fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
+    pipe_with_capacity(0)
+}
+
+/// `bytes` is the suggested buffer size; zero selects the system default.
+fn pipe_with_capacity(bytes: u32) -> io::Result<(OwnedHandle, OwnedHandle)> {
     let security = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: null_mut(),
         bInheritHandle: 1,
     };
     let (mut read, mut write) = (null_mut(), null_mut());
-    check(unsafe { CreatePipe(&mut read, &mut write, &security, 0) })?;
+    check(unsafe { CreatePipe(&mut read, &mut write, &security, bytes) })?;
     // SAFETY: successful CreatePipe returned two uniquely owned valid handles.
     let read = unsafe { OwnedHandle::from_raw_handle(read) };
     let write = unsafe { OwnedHandle::from_raw_handle(write) };

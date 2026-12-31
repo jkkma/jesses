@@ -128,6 +128,14 @@ impl OwnedChild {
         Self::spawn_with_input(spec, false, None, environment)
     }
 
+    /// Unix pipes already hold far more than one page, so keep their default.
+    pub(super) fn spawn_producer(
+        spec: &CommandSpec,
+        environment: Option<&super::ChildEnvironment>,
+    ) -> io::Result<Self> {
+        Self::spawn_with_environment(spec, environment)
+    }
+
     pub(super) fn spawn_with_stdin(spec: &CommandSpec) -> io::Result<Self> {
         Self::spawn_with_input(spec, true, None, None)
     }

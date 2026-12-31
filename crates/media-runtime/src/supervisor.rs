@@ -59,6 +59,10 @@ pub(crate) async fn with_capture_observer<T>(
 const RECORD_BYTES: usize = 8192;
 const LOG_BYTES: u64 = 4 * 1024 * 1024;
 const PIPE_BYTES: usize = 64 * 1024;
+/// Relay buffer and, on Windows, producer pipe size for a two-stage pipeline.
+/// The default 4 KiB pipe costs over 20,000 reads a second for raw 4K video.
+/// Sizes above this only added memory in measurements with real encoders.
+const RELAY_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct CommandSpec {
@@ -1076,7 +1080,7 @@ async fn run_pipeline_execute(
         platform::OwnedChild::spawn_with_stdin(consumer_spec)?
     };
     let mut producer =
-        match platform::OwnedChild::spawn_with_environment(producer_spec, producer_environment) {
+        match platform::OwnedChild::spawn_producer(producer_spec, producer_environment) {
             Ok(child) => child,
             Err(error) => {
                 consumer
@@ -1228,7 +1232,7 @@ async fn transfer_binary(
 ) -> io::Result<(u64, Vec<u8>)> {
     // Keep large buffers off the async state-machine stack. Nested job/pipeline
     // futures otherwise overflow Windows' default thread stack when moved.
-    let mut buffer = vec![0_u8; PIPE_BYTES];
+    let mut buffer = vec![0_u8; RELAY_BYTES];
     let mut total = 0_u64;
     let mut prefix = Vec::new();
     const PREFIX_LIMIT: usize = 512;
