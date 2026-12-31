@@ -144,8 +144,16 @@ class PackageTests(unittest.TestCase):
         output = self.root / "collected"
         with patch.object(package, "source_revision", return_value={}):
             package.collect(build, output, "x86_64-pc-windows-msvc", "release")
-        manifest = json.loads((output / "artifact-manifest.json").read_text())
+        receipt = output / "artifact-manifest.json"
+        manifest = json.loads(receipt.read_text())
         self.assertFalse(any(item["path"].endswith(".exe") for item in manifest["artifacts"]))
+        checksums = (output / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+        self.assertIn(f"{package.digest(receipt)}  {receipt.name}", checksums)
+        for item in manifest["artifacts"]:
+            artifact = output / item["path"]
+            self.assertEqual(item["size"], artifact.stat().st_size)
+            self.assertEqual(item["sha256"], package.digest(artifact))
+            self.assertIn(f"{item['sha256']}  {item['path']}", checksums)
         archives = list(output.glob("*.zip"))
         self.assertEqual(len(archives), 1)
         extracted = self.root / "extracted-zip"
@@ -213,6 +221,18 @@ class PackageTests(unittest.TestCase):
         self.assertFalse((installed / "jesses.portable").exists())
         self.assertEqual(package.verify(installed)["storage"], "installed")
 
+    def test_staging_rejects_redirected_entries_before_copying_any_tool_files(self):
+        tools = self.root / "tools"
+        tools.mkdir()
+        (tools / "encoder.exe").write_bytes(b"tool")
+        redirected = tools / "zz-redirected"
+        redirected.mkdir()
+        destination = self.root / "redirect-rejected"
+        with patch.object(type(redirected), "is_junction", lambda path: path == redirected):
+            with self.assertRaisesRegex(ValueError, "redirected entries"):
+                package.assemble(self.executable, destination, "x86_64-pc-windows-msvc", "debug", True, tools)
+        self.assertFalse((destination / "resources/tools").exists())
+
     def test_relative_and_empty_path_entries_cannot_supply_a_tool(self):
         self.assertIsNone(package.find_on_path("ffmpeg", "."))
         self.assertIsNone(package.find_on_path("ffmpeg", ""))
@@ -230,20 +250,59 @@ class PackageTests(unittest.TestCase):
             records.append({"path": name, "sha256": package.digest(tools / name)})
         (tools / "manifest.json").write_text(json.dumps({
             "schemaVersion": 1, "target": "x86_64-pc-windows-msvc",
-            "tools": [{"id": "svt-av1-hdr", **records[0], "source": records[1], "licenses": [records[2]], "additionalSources": [records[3]], "supportFiles": [records[4]], "buildInputs": [records[5]]}],
+            "tools": [
+                {"id": "svt-av1-hdr", **records[0], "source": records[1], "licenses": [records[2]],
+                 "additionalSources": [records[3]], "supportFiles": [records[4]], "buildInputs": [records[5]]},
+                {"id": "second-encoder", **records[0], "source": records[1], "licenses": [records[2]]},
+            ],
         }), encoding="utf-8")
         bundled = self.root / "bundled"
-        with patch.object(package, "source_revision", return_value={}):
+        with patch.object(package, "source_revision", return_value={}), patch.object(package, "digest", wraps=package.digest) as hashed:
             package.assemble(self.executable, bundled, "x86_64-pc-windows-msvc", "debug", True, tools)
-        self.assertEqual(package.verify(bundled)["tools"], "bundledWithExternalDependencies")
-        (bundled / "resources/tools/source.tar.gz").write_bytes(b"different source")
+        self.assertTrue(all(not call.args[0].is_relative_to(tools) for call in hashed.call_args_list))
+        staged_source = bundled.resolve() / "resources/tools/source.tar.gz"
+        self.assertEqual([call.args[0] for call in hashed.call_args_list].count(staged_source), 2)
+
+        with patch.object(package, "digest", wraps=package.digest) as hashed:
+            self.assertEqual(package.verify(bundled)["tools"], "bundledWithExternalDependencies")
+        paths = [call.args[0] for call in hashed.call_args_list]
+        self.assertEqual(len(paths), len(set(paths)))
+        self.assertIn(staged_source, paths)
+
         manifest_path = bundled / package.MANIFEST
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        original_manifest = manifest_path.read_bytes()
+        manifest = json.loads(original_manifest)
+        receipt = bundled / "resources/tools/manifest.json"
+        original_receipt = receipt.read_bytes()
+        conflicting_receipt = json.loads(original_receipt)
+        # A receipt may spell a source differently on a case-insensitive filesystem.
+        if staged_source.with_name("SOURCE.TAR.GZ").is_file():
+            conflicting_receipt["tools"][1]["source"]["path"] = "SOURCE.TAR.GZ"
+            receipt.write_text(json.dumps(conflicting_receipt), encoding="utf-8")
+            manifest["files"] = package.inventory(bundled)
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            self.assertEqual(package.verify(bundled)["tools"], "bundledWithExternalDependencies")
+            conflicting_receipt["tools"][1]["source"]["path"] = "source.tar.gz"
+        conflicting_receipt["tools"][1]["source"]["sha256"] = "0" * 64
+        receipt.write_text(json.dumps(conflicting_receipt), encoding="utf-8")
         manifest["files"] = package.inventory(bundled)
         manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "Bundled tool, source or license checksum mismatch"):
             package.verify(bundled)
-        (bundled / "resources/tools/source.tar.gz").write_bytes(b"source")
+        receipt.write_bytes(original_receipt)
+        manifest_path.write_bytes(original_manifest)
+
+        staged_source.write_bytes(b"SOURCE")
+        output = self.root / "bundled.zip"
+        with self.assertRaisesRegex(ValueError, "file sizes, hashes or inventory"):
+            package.archive(bundled, output)
+        self.assertFalse(output.exists())
+
+        manifest["files"] = package.inventory(bundled)
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Bundled tool, source or license checksum mismatch"):
+            package.verify(bundled)
+        staged_source.write_bytes(b"source")
         for name in ("library-source.tar.gz", "codec.dll", "build.py"):
             with self.subTest(name=name):
                 path = bundled / "resources/tools" / name

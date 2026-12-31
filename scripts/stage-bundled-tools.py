@@ -84,21 +84,31 @@ def digest(path: Path) -> str:
 
 
 def aom_tree_sha256(path: Path) -> str:
+    contents = {}
+    total_size = 0
+    # Hash payloads in archive order so compressed archives only need a forward read.
+    # Sort the names after reading, retaining the original pin format.
     with tarfile.open(path) as archive:
-        members = archive.getmembers()
-        if len(members) > 30_000 or sum(item.size for item in members) > MAX_DOWNLOAD:
-            raise ValueError("The AOM source archive exceeds bounds.")
-        output = hashlib.sha256()
-        seen = set()
-        for item in sorted(members, key=lambda member: member.name):
+        for count, item in enumerate(archive, 1):
+            total_size += item.size
+            if count > 30_000 or item.size < 0 or total_size > MAX_DOWNLOAD:
+                raise ValueError("The AOM source archive exceeds bounds.")
             parts = PurePosixPath(item.name).parts
             if (not parts or item.name.startswith("/") or "\\" in item.name or
-                    ".." in parts or item.name in seen or not (item.isfile() or item.isdir())):
+                    ".." in parts or item.name in contents or not (item.isfile() or item.isdir())):
                 raise ValueError(f"Unsafe AOM source member: {item.name}")
-            seen.add(item.name)
-            content = hashlib.sha256(archive.extractfile(item).read()).hexdigest().encode() if item.isfile() else b"DIR"
-            output.update(item.name.encode() + b"\0" + content + b"\n")
-        return output.hexdigest()
+            if item.isdir():
+                contents[item.name] = b"DIR"
+            else:
+                content = hashlib.sha256()
+                with archive.extractfile(item) as source:
+                    while block := source.read(256 * 1024):
+                        content.update(block)
+                contents[item.name] = content.hexdigest().encode()
+    result = hashlib.sha256()
+    for name in sorted(contents):
+        result.update(name.encode() + b"\0" + contents[name] + b"\n")
+    return result.hexdigest()
 
 
 def stage_x264(delivery: Path, tools_root: Path, target: str) -> dict:

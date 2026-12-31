@@ -1,5 +1,7 @@
 """Failure-injection checks for additional Windows standalone deliveries."""
 
+import gzip
+import hashlib
 import importlib.util
 import io
 import json
@@ -22,18 +24,113 @@ builder_spec.loader.exec_module(builder)
 
 
 class AomSourceTreeTests(unittest.TestCase):
-    def test_archive_timestamps_do_not_change_pinned_file_tree(self):
-        with tempfile.TemporaryDirectory(prefix="jesses-aom-tree-test-") as root:
-            paths = [Path(root) / f"archive-{index}.tar.gz" for index in range(3)]
-            for index, path in enumerate(paths):
-                with tarfile.open(path, "w:gz") as archive:
-                    data = b"same pinned source" if index < 2 else b"modified source"
-                    member = tarfile.TarInfo("common/y4minput.c")
-                    member.size = len(data)
-                    member.mtime = 100 + index
-                    archive.addfile(member, io.BytesIO(data))
-            self.assertEqual(builder.aom_tree_sha256(paths[0]), builder.aom_tree_sha256(paths[1]))
-            self.assertNotEqual(builder.aom_tree_sha256(paths[0]), builder.aom_tree_sha256(paths[2]))
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="jesses-aom-tree-test-")
+        self.addCleanup(temporary.cleanup)
+        self.archive = Path(temporary.name) / "source.tar.gz"
+
+    def write_archive(self, members, *, mtime=100, mode="w:gz"):
+        with tarfile.open(self.archive, mode) as archive:
+            for member, data in members:
+                member.size = len(data)
+                member.mtime = mtime
+                archive.addfile(member, io.BytesIO(data))
+
+    def test_shuffled_archives_keep_the_legacy_tree_digest(self):
+        directory = tarfile.TarInfo("common/")
+        directory.type = tarfile.DIRTYPE
+        contiguous = tarfile.TarInfo("./common//data")
+        contiguous.type = tarfile.CONTTYPE
+        sparse = tarfile.TarInfo("common/sparse")
+        sparse.pax_headers = {"GNU.sparse.map": "4,4,12,3", "GNU.sparse.size": "18"}
+        large = tarfile.TarInfo("common/" + "é" * 110)
+        payload = b"large source fixture\n" * 100_000
+        members = [(large, payload), (directory, b""), (sparse, b"abcdxyz"),
+                   (contiguous, b"contiguous"), (tarfile.TarInfo("common/data"), b"distinct name"),
+                   (tarfile.TarInfo("common/empty"), b"")]
+        self.write_archive(members)
+        # Match the former whole-member digest, including the parser's name spelling.
+        legacy = hashlib.sha256()
+        with tarfile.open(self.archive) as archive:
+            for member in sorted(archive.getmembers(), key=lambda item: item.name):
+                if member.isdir():
+                    content = b"DIR"
+                else:
+                    with archive.extractfile(member) as stream:
+                        data = stream.read()
+                    if member.name == "common/sparse":
+                        self.assertEqual(data, b"\0" * 4 + b"abcd" + b"\0" * 4 + b"xyz" + b"\0" * 3)
+                    content = hashlib.sha256(data).hexdigest().encode()
+                legacy.update(member.name.encode() + b"\0" + content + b"\n")
+        expected = legacy.hexdigest()
+        self.assertEqual(stager.aom_tree_sha256(self.archive), expected)
+
+        self.write_archive(reversed(members), mtime=101, mode="w")
+        plain = self.archive.read_bytes()
+        midpoint = len(plain) // 2
+        # A valid tar can span concatenated gzip members, even within a large payload.
+        self.archive.write_bytes(gzip.compress(plain[:midpoint]) + gzip.compress(plain[midpoint:]))
+        self.assertEqual(stager.aom_tree_sha256(self.archive), expected)
+
+        self.write_archive([*members[1:], (large, payload[:-1] + b"!")])
+        self.assertNotEqual(stager.aom_tree_sha256(self.archive), expected)
+
+    def test_rejects_unsafe_types_paths_and_duplicates(self):
+        for name, kind, copies in [("/absolute", tarfile.REGTYPE, 1), ("common/../escape", tarfile.REGTYPE, 1),
+                                   ("common\\escape", tarfile.REGTYPE, 1), ("common/link", tarfile.SYMTYPE, 1),
+                                   ("common/link", tarfile.LNKTYPE, 1), ("common/pipe", tarfile.FIFOTYPE, 1),
+                                   ("common/repeated", tarfile.REGTYPE, 2), ("common/repeated", tarfile.DIRTYPE, 2)]:
+            with self.subTest(name=name, kind=kind, copies=copies):
+                entry = tarfile.TarInfo(name)
+                entry.type = kind
+                self.write_archive([(entry, b"")] * copies)
+                with self.assertRaisesRegex(ValueError, "Unsafe AOM source member"):
+                    stager.aom_tree_sha256(self.archive)
+
+    def test_rejects_truncated_and_oversized_members(self):
+        entry = tarfile.TarInfo("common/source.c")
+        entry.size = 1024
+        self.archive.write_bytes(gzip.compress(entry.tobuf() + b"short payload"))
+        with self.assertRaises(tarfile.ReadError):
+            stager.aom_tree_sha256(self.archive)
+
+        entry.size = 512 * 1024 * 1024 + 1
+        self.archive.write_bytes(gzip.compress(entry.tobuf()))
+        with self.assertRaisesRegex(ValueError, "AOM source archive exceeds bounds"):
+            stager.aom_tree_sha256(self.archive)
+
+    def test_builder_uses_the_stager_from_the_verified_media_delivery(self):
+        media = self.archive.parent / "media"
+        recipes = media / "build/scripts"
+        recipes.mkdir(parents=True)
+        retained_stager = recipes / "stage-bundled-tools.py"
+        shutil.copy2(stager.__file__, retained_stager)
+        retained_builder = recipes / "build-package-ffmpeg.py"
+        retained_builder.write_text("def verify_compiler(compiler):\n    pass\n", encoding="utf-8")
+        (media / "build-provenance.json").write_text(json.dumps({
+            "schemaVersion": 1, "target": "x86_64-pc-windows-msvc",
+            "additionalSources": [{"base": "mingw-w64-" + name} for name in ("gcc", "crt", "headers", "winpthreads")],
+            "buildInputs": [{"path": item.relative_to(media).as_posix(), "sha256": builder.digest(item)}
+                            for item in (retained_stager, retained_builder)],
+        }), encoding="utf-8")
+        builder.pinned_media(media, self.archive.parent / "compiler")
+        isolated_stager = builder.module("isolated_media_stager", retained_stager)
+
+        self.write_archive([(tarfile.TarInfo("common/source.c"), b"original source")])
+        pin = {"url": "https://example.test/aom.tar.gz", "treeSha256": stager.aom_tree_sha256(self.archive)}
+        with patch.object(builder, "urlopen", return_value=io.BytesIO(self.archive.read_bytes())) as fetch:
+            cached = builder.download_aom(pin, self.archive.parent, isolated_stager.aom_tree_sha256)
+            self.assertEqual(cached.read_bytes(), self.archive.read_bytes())
+            self.assertEqual(builder.download_aom(pin, self.archive.parent, isolated_stager.aom_tree_sha256), cached)
+            fetch.assert_called_once()
+
+        self.write_archive([(tarfile.TarInfo("common/source.c"), b"tampered source")])
+        cached.write_bytes(self.archive.read_bytes())
+        with self.assertRaisesRegex(ValueError, "cached AOM source tree changed"):
+            builder.download_aom(pin, self.archive.parent, isolated_stager.aom_tree_sha256)
+        retained_stager.write_bytes(retained_stager.read_bytes() + b"\n")
+        with self.assertRaisesRegex(ValueError, "shared media build inputs changed"):
+            builder.pinned_media(media, self.archive.parent / "compiler")
 
 
 class ExtraEncoderStageTests(unittest.TestCase):
