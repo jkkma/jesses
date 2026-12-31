@@ -68,30 +68,12 @@ def safe_extract(archive, destination, root=None):
     archive.extractall(destination, filter="data")
 
 
-def aom_tree_sha256(archive_path):
-    with tarfile.open(archive_path) as archive:
-        members = archive.getmembers()
-        if len(members) > 30_000 or sum(item.size for item in members) > MAX_SOURCE_BYTES:
-            raise ValueError("The AOM source archive exceeds bounds.")
-        result = hashlib.sha256()
-        seen = set()
-        for item in sorted(members, key=lambda member: member.name):
-            parts = PurePosixPath(item.name).parts
-            if (not parts or item.name.startswith("/") or "\\" in item.name or
-                    ".." in parts or item.name in seen or not (item.isfile() or item.isdir())):
-                raise ValueError(f"Unsafe AOM source member: {item.name}")
-            seen.add(item.name)
-            content = hashlib.sha256(archive.extractfile(item).read()).hexdigest().encode() if item.isfile() else b"DIR"
-            result.update(item.name.encode() + b"\0" + content + b"\n")
-        return result.hexdigest()
-
-
-def download_aom(pin, cache):
+def download_aom(pin, cache, tree_sha256):
     # Gitiles currently stamps each response's tar members with request time.
     # Pin the complete file tree and commit rather than unstable tar metadata.
     cached = cache / f"aom-{pin['treeSha256']}.tar.gz"
     if cached.exists():
-        if cached.is_symlink() or aom_tree_sha256(cached) != pin["treeSha256"]:
+        if cached.is_symlink() or tree_sha256(cached) != pin["treeSha256"]:
             raise ValueError("The cached AOM source tree changed.")
         return cached
     temporary = cache / f"aom-{pin['treeSha256']}.partial-{uuid.uuid4().hex}"
@@ -102,12 +84,12 @@ def download_aom(pin, cache):
             if count > MAX_SOURCE_BYTES:
                 raise ValueError("The AOM source download exceeds its bound.")
             output.write(block)
-    if aom_tree_sha256(temporary) != pin["treeSha256"]:
+    if tree_sha256(temporary) != pin["treeSha256"]:
         raise ValueError(f"The AOM source tree changed; retained for inspection: {temporary}")
     try:
         os.link(temporary, cached)
     except FileExistsError:
-        if aom_tree_sha256(cached) != pin["treeSha256"]:
+        if tree_sha256(cached) != pin["treeSha256"]:
             raise ValueError("A different AOM source archive appeared in the cache.")
     temporary.unlink()
     return cached
@@ -193,7 +175,7 @@ def run_logged(commands, destination, env):
 
 def build_aom(destination, cache, lock, compiler, helper, stager, *, jobs=8):
     pin = lock["aom"]
-    archive = download_aom(pin, cache)
+    archive = download_aom(pin, cache, stager.aom_tree_sha256)
     source = destination / "aom-source"
     source.mkdir()
     with tarfile.open(archive) as bundle:

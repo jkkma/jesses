@@ -56,14 +56,19 @@ def source_revision() -> dict:
             "note": "Records the packaging checkout; the executable hash identifies the supplied binary. This is not a source-to-binary attestation."}
 
 
-def inventory(directory: Path) -> list[dict]:
+def package_files(directory: Path) -> list[Path]:
     files = []
     for path in sorted(directory.rglob("*")):
         if path.is_symlink() or path.is_junction():
             raise ValueError(f"A package must not contain redirected entries: {path}")
         if path.is_file() and path != directory / MANIFEST:
-            files.append({"path": path.relative_to(directory).as_posix(), "size": path.stat().st_size, "sha256": digest(path)})
+            files.append(path)
     return files
+
+
+def inventory(directory: Path) -> list[dict]:
+    return [{"path": path.relative_to(directory).as_posix(), "size": path.stat().st_size, "sha256": digest(path)}
+            for path in package_files(directory)]
 
 
 def write_json(path: Path, value: object) -> None:
@@ -98,10 +103,11 @@ def assemble(executable: Path, destination: Path, target: str, profile: str, por
     if portable:
         (destination / "jesses.portable").write_bytes(b"1\n")
     if tool_resources is not None:
-        for entry in inventory(tool_resources):
-            source = tool_resources / relative_path(entry["path"])
+        for path in package_files(tool_resources):
+            name = relative_path(path.relative_to(tool_resources).as_posix())
+            source = tool_resources / name
             regular_file(source)
-            output = destination / "resources/tools" / relative_path(entry["path"])
+            output = destination / "resources/tools" / name
             output.parent.mkdir(parents=True, exist_ok=True)
             with source.open("rb") as original, output.open("xb") as staged:
                 shutil.copyfileobj(original, staged)
@@ -154,7 +160,10 @@ def verify(directory: Path) -> dict:
             for record in records:
                 source = directory / "resources/tools" / relative_path(record["path"])
                 regular_file(source)
-                if digest(source) != record["sha256"]:
+                entry = actual.get(source.relative_to(directory).as_posix())
+                # A filesystem alias may be valid without matching the inventory's spelling.
+                actual_sha256 = digest(source) if entry is None else entry["sha256"]
+                if actual_sha256 != record["sha256"]:
                     raise ValueError(f"Bundled tool, source or license checksum mismatch: {record['path']}")
     elif manifest["tools"] != "external" or (directory / "resources/tools").exists():
         raise ValueError("The bundled tool manifest is missing.")
