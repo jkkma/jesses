@@ -8,6 +8,232 @@ use std::{
 };
 use tokio::sync::watch;
 
+#[tokio::test]
+#[ignore = "requires the source-pinned grain provider and real FFmpeg/FFprobe"]
+async fn sampled_grain_measures_seeked_pairs_and_applies_a_fractional_full_timeline() {
+    use media_core::UtilityResult;
+
+    let fixture = Fixture::new();
+    let input = fixture.0.join("fractional.mkv");
+    let output = fixture.0.join("sampled.tbl");
+    let path = |item: &Path| item.to_string_lossy().into_owned();
+    let (owner, cancel) = watch::channel(false);
+    let mut options = args(&[
+        "-v",
+        "error",
+        "-nostdin",
+        "-n",
+        "-filter_threads",
+        "1",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x96:rate=24000/1001:duration=40,noise=alls=10:allf=t+u",
+        "-c:v",
+        "libx264",
+        "-threads",
+        "2",
+        "-g",
+        "36",
+        "-keyint_min",
+        "36",
+        "-sc_threshold",
+        "0",
+        "-crf",
+        "14",
+    ]);
+    options.push(input.as_os_str().to_owned());
+    command("ffmpeg", options).await;
+    let original = std::fs::read(&input).unwrap();
+    let request = |source: &Path, table: &Path, sample_count, keep| {
+        UtilityRequest::Grain(GrainRequest::MeasureSource {
+            source_path: path(source),
+            output_table_path: path(table),
+            denoise_strength: 4,
+            denoised_output_path: keep,
+            sample_count,
+        })
+    };
+
+    let start = std::time::Instant::now();
+    let full_table = fixture.0.join("full.tbl");
+    media_runtime::run_utility(request(&input, &full_table, None, None), cancel.clone())
+        .await
+        .unwrap();
+    let full_elapsed = start.elapsed();
+
+    let start = std::time::Instant::now();
+    let measured =
+        media_runtime::run_utility(request(&input, &output, Some(8), None), cancel.clone())
+            .await
+            .unwrap();
+    let sampled_elapsed = start.elapsed();
+    let UtilityResult::GrainTable(result) = measured else {
+        panic!("expected grain table")
+    };
+    eprintln!(
+        "Full: {full_elapsed:?}, sampled: {sampled_elapsed:?}. {} {:?}",
+        result.message, result.diagnostics
+    );
+    assert!(
+        result
+            .message
+            .contains("Measured 192 of 960 frames (20.0%)")
+    );
+    let source_decodes: usize = result.diagnostics[0]
+        .split(": ")
+        .nth(1)
+        .unwrap()
+        .trim_end_matches('.')
+        .parse()
+        .unwrap();
+    assert!(source_decodes < 480);
+    let table = media_runtime::read_av1an_grain_table(path(&output)).unwrap();
+    let ranges = |table: &str| {
+        table
+            .lines()
+            .filter_map(|line| line.strip_prefix("E "))
+            .map(|line| {
+                let range = line
+                    .split_ascii_whitespace()
+                    .take(2)
+                    .map(|value| value.parse::<u64>().unwrap())
+                    .collect::<Vec<_>>();
+                (range[0], range[1])
+            })
+            .collect::<Vec<_>>()
+    };
+    let source_ranges = ranges(&table);
+    assert_eq!(source_ranges.len(), 8);
+    assert_eq!(source_ranges[0].0, 0);
+    assert_eq!(source_ranges.last().unwrap().1, 400_400_000);
+    assert!(source_ranges.windows(2).all(|pair| pair[0].1 == pair[1].0));
+
+    let av1 = fixture.0.join("matching.ivf");
+    let mut options = args(&["-v", "error", "-nostdin", "-n", "-threads", "2", "-i"]);
+    options.push(input.as_os_str().to_owned());
+    options.extend(args(&[
+        "-c:v",
+        "libaom-av1",
+        "-cpu-used",
+        "8",
+        "-threads",
+        "2",
+        "-lag-in-frames",
+        "0",
+        "-crf",
+        "30",
+        "-b:v",
+        "0",
+    ]));
+    options.push(av1.as_os_str().to_owned());
+    command("ffmpeg", options).await;
+    let grained = fixture.0.join("grained.ivf");
+    media_runtime::run_utility(
+        UtilityRequest::Grain(GrainRequest::Apply {
+            input_path: path(&av1),
+            output_path: path(&grained),
+            source: GrainSource::Table {
+                table_path: path(&output),
+            },
+        }),
+        cancel.clone(),
+    )
+    .await
+    .unwrap();
+    let readback = fixture.0.join("readback.tbl");
+    media_runtime::run_utility(
+        UtilityRequest::Grain(GrainRequest::Extract {
+            input_path: path(&grained),
+            output_table_path: path(&readback),
+        }),
+        cancel.clone(),
+    )
+    .await
+    .unwrap();
+    let extracted = media_runtime::read_av1an_grain_table(path(&readback)).unwrap();
+    let exposed = ranges(&extracted);
+    assert_eq!(exposed.len(), 8);
+    assert_eq!(exposed[0].0, 0);
+    assert!(exposed.last().unwrap().1 >= 400_400_000);
+    let models = |table: &str| {
+        table
+            .lines()
+            .skip(1)
+            .filter(|line| !line.starts_with("E "))
+            .map(|line| line.split_ascii_whitespace().collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(models(&table), models(&extracted));
+    for (index, (start, _)) in exposed.iter().enumerate() {
+        let frame = index as u64 * 120;
+        let expected = (frame * 10_000_000 * 1001).div_ceil(24000);
+        assert!(
+            start.abs_diff(expected) <= 1,
+            "readback grain model must start on frame {frame}"
+        );
+    }
+    assert_eq!(ivf_clock(&av1), ivf_clock(&grained));
+    assert_eq!(base_pixels(&av1).await, base_pixels(&grained).await);
+    assert_eq!(std::fs::read(&input).unwrap(), original);
+
+    let refused = fixture.0.join("refused.tbl");
+    for (count, keep, code) in [
+        (32, None, "UTILITY_GRAIN_SAMPLING_UNSUPPORTED"),
+        (7, None, "UTILITY_GRAIN_SAMPLING_INVALID"),
+        (
+            8,
+            Some(path(&fixture.0.join("denoised.mkv"))),
+            "UTILITY_GRAIN_SAMPLING_INVALID",
+        ),
+    ] {
+        let error = media_runtime::run_utility(
+            request(&input, &refused, Some(count), keep),
+            cancel.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, code);
+        assert!(!refused.exists());
+    }
+    let vfr = fixture.0.join("gap.mkv");
+    let mut options = args(&["-v", "error", "-nostdin", "-n", "-threads", "2", "-i"]);
+    options.push(input.as_os_str().to_owned());
+    options.extend(args(&[
+        "-vf",
+        r"select=not(eq(n\,400))",
+        "-fps_mode",
+        "passthrough",
+        "-c:v",
+        "libx264",
+        "-threads",
+        "2",
+        "-preset",
+        "ultrafast",
+    ]));
+    options.push(vfr.as_os_str().to_owned());
+    command("ffmpeg", options).await;
+    let error = media_runtime::run_utility(request(&vfr, &refused, Some(8), None), cancel.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "UTILITY_GRAIN_SAMPLING_UNSUPPORTED");
+    assert!(error.message.contains("constant frame rate"));
+    assert!(!refused.exists());
+
+    let error = media_runtime::with_utility_progress(
+        move |progress| {
+            if progress.phase == "tool" && progress.message.contains("sample") {
+                owner.send_replace(true);
+            }
+        },
+        media_runtime::run_utility(request(&input, &refused, Some(8), None), cancel),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "UTILITY_CANCELED");
+    assert!(!refused.exists());
+}
+
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {

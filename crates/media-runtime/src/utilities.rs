@@ -51,6 +51,7 @@ mod video_container;
 pub use batch::run_utility_batch;
 mod deinterlace_resolution;
 mod grain_measure;
+mod grain_samples;
 mod temporal_exports;
 pub use deinterlace_resolution::resolve_deinterlace;
 
@@ -854,6 +855,7 @@ struct ProbeDocument {
 
 #[derive(Debug, Deserialize)]
 struct ProbeFormat {
+    format_name: Option<String>,
     duration: Option<Value>,
     start_time: Option<Value>,
     #[serde(default)]
@@ -892,6 +894,7 @@ struct ProbeStream {
     color_primaries: Option<String>,
     chroma_location: Option<String>,
     nb_read_frames: Option<Value>,
+    nb_read_packets: Option<Value>,
     extradata_size: Option<u64>,
     extradata_hash: Option<String>,
     #[serde(default)]
@@ -3191,7 +3194,23 @@ async fn run_grain(
             output_table_path,
             denoise_strength,
             denoised_output_path,
+            sample_count,
         } => {
+            if let Some(count) = sample_count {
+                return grain_samples::measure(
+                    &source_path,
+                    &output_table_path,
+                    grain_samples::Sampling {
+                        count,
+                        strength: denoise_strength,
+                        keep_reference: denoised_output_path.is_some(),
+                    },
+                    &grav1synth,
+                    &ffprobe,
+                    cancel,
+                )
+                .await;
+            }
             grain_measure::measure_source(
                 source_path,
                 output_table_path,

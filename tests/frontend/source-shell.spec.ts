@@ -612,7 +612,7 @@ test('Film Grain runs through the shared action with automatic output naming', a
             .request,
       ),
     )
-    .toMatchObject({
+    .toEqual({
       kind: 'grain',
       request: {
         operation: 'measureSource',
@@ -624,6 +624,62 @@ test('Film Grain runs through the shared action with automatic output naming', a
   await expect(page.getByRole('log', { name: 'Recent activity' })).toContainText(
     'Grain table created.',
   );
+});
+
+test('Film Grain sampling is opt-in and requests only a table', async ({ page }) => {
+  await page.getByRole('button', { name: 'Add Files…' }).click();
+  await page.getByRole('option', { name: /A.mkv/ }).click();
+  await page.getByRole('button', { name: 'Load Tracks' }).click();
+  await page.getByRole('button', { name: 'Utilities', exact: true }).click();
+  const card = page
+    .getByRole('region', { name: 'Utilities' })
+    .locator('article')
+    .filter({ hasText: /Film Grain/ });
+  await card.getByRole('button', { name: /Configure/ }).click();
+  const dialog = page.getByRole('dialog', { name: 'Configure Film Grain (AV1)' });
+  const coverage = dialog.getByLabel('Measurement coverage');
+  const keep = dialog.getByRole('checkbox', { name: 'Keep the denoised video too' });
+  await expect(coverage).toHaveValue('0');
+  await expect(coverage.locator('option')).toHaveText([
+    'Full video',
+    '8 one-second clips',
+    '16 one-second clips',
+    '32 one-second clips',
+    '64 one-second clips',
+    '128 one-second clips',
+  ]);
+  await keep.check();
+  await coverage.selectOption({ label: '32 one-second clips' });
+  await expect(keep).toBeDisabled();
+  await expect(dialog).toContainText('Sampling can miss grain changes within and between clips.');
+  await coverage.selectOption({ label: 'Full video' });
+  await expect(keep).toBeEnabled();
+  await expect(keep).toBeChecked();
+  await coverage.selectOption({ label: '32 one-second clips' });
+  await dialog.getByRole('button', { name: 'OK' }).click();
+  await page.getByRole('button', { name: 'Run: Film grain edit' }).click();
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          (globalThis as any).__shellCalls.find((c: any) => c.command === 'run_utility')?.payload
+            .request,
+      ),
+    )
+    .toEqual({
+      kind: 'grain',
+      request: {
+        operation: 'measureSource',
+        sourcePath: 'C:\\media\\A.mkv',
+        outputTablePath: '',
+        denoiseStrength: 4,
+        sampleCount: 32,
+      },
+    });
+  await page.reload();
+  await page.getByRole('button', { name: 'Utilities', exact: true }).click();
+  await card.getByRole('button', { name: /Configure/ }).click();
+  await expect(coverage).toHaveValue('0');
 });
 
 test('bitrate chart selection displays range and double click resets it', async ({ page }) => {

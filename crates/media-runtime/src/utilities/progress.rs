@@ -220,6 +220,15 @@ pub(super) fn grain_estimate(width: u32, height: u32, frames: u64) {
     }));
 }
 
+pub(super) fn grain_sample_estimate(width: u32, height: u32, frames: u64) {
+    let _ = CURRENT.try_with(|context| {
+        // The child reports timestamps inside one clip. Do not extrapolate
+        // those timestamps to the complete source when estimating time left.
+        context.update(|state| state.value.duration_seconds = None);
+    });
+    grain_estimate(width, height, frames);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

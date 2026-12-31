@@ -134,7 +134,11 @@ export type SubtitleOcrRequest = { inputPath: string, subtitleStreamIndex: numbe
  */
 language: string, outputPath: string, };
 
-export type GrainRequest = { "operation": "measureSource", sourcePath: string, outputTablePath: string, denoiseStrength: number, denoisedOutputPath?: string, } | { "operation": "measure", sourcePath: string, denoisedPath: string, outputTablePath: string, } | { "operation": "extract", inputPath: string, outputTablePath: string, } | { "operation": "apply", inputPath: string, outputPath: string, source: GrainSource, } | { "operation": "rewriteHeaders", inputPath: string, outputPath: string, source: GrainSource, } | { "operation": "remove", inputPath: string, outputPath: string, };
+export type GrainRequest = { "operation": "measureSource", sourcePath: string, outputTablePath: string, denoiseStrength: number, denoisedOutputPath?: string,
+/**
+ * Seek to this many one-second clips instead of measuring every frame.
+ */
+sampleCount?: number, } | { "operation": "measure", sourcePath: string, denoisedPath: string, outputTablePath: string, } | { "operation": "extract", inputPath: string, outputTablePath: string, } | { "operation": "apply", inputPath: string, outputPath: string, source: GrainSource, } | { "operation": "rewriteHeaders", inputPath: string, outputPath: string, source: GrainSource, } | { "operation": "remove", inputPath: string, outputPath: string, };
 
 export type GrainSource = { "kind": "table", tablePath: string, } | { "kind": "preset", preset: string, } | { "kind": "photonNoise", iso: number, chroma: boolean, };
 

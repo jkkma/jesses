@@ -222,6 +222,7 @@
     ]),
     denoise = $state(4),
     keepDenoised = $state(false),
+    grainSampleCount = $state(0),
     iso = $state(400),
     chroma = $state(false);
   let grainAvailable = $state<boolean | null>(null);
@@ -735,6 +736,8 @@
       return mainVideo.codec?.toLowerCase() === 'av1'
         ? ''
         : 'This file is not AV1, so this operation cannot run on it - the film grain it edits lives in an AV1 bitstream. Measure works on any source.';
+    if (grainSampleCount)
+      return 'Sampling can miss grain changes within and between clips. Timed tables work with Film Grain Apply and standalone AOM. SVT-AV1 and parallel AV1AN require a single model.';
     const [numerator, denominator] = (mainVideo.frameRate ?? '').split('/').map(Number);
     const rate = denominator > 0 ? numerator / denominator : numerator;
     if (!file.durationSeconds || !rate || !mainVideo.width || !mainVideo.height)
@@ -818,7 +821,7 @@
     }
     if (id === 'grain')
       return grainOp === 'measureSource'
-        ? `Measure · denoise ${denoise}${keepDenoised ? ' · keep video' : ''}`
+        ? `Measure · denoise ${denoise}${grainSampleCount ? ` · ${grainSampleCount} clips` : keepDenoised ? ' · keep video' : ''}`
         : grainOp === 'extract'
           ? 'Extract table'
           : grainOp === 'remove'
@@ -928,7 +931,11 @@
               sourcePath: entry.path,
               outputTablePath: '',
               denoiseStrength: Math.max(1, Math.min(16, Math.trunc(denoise || 4))),
-              ...(keepDenoised ? { denoisedOutputPath: '' } : {}),
+              ...(grainSampleCount
+                ? { sampleCount: grainSampleCount }
+                : keepDenoised
+                  ? { denoisedOutputPath: '' }
+                  : {}),
             }
           : grainOp === 'extract'
             ? { operation: 'extract', inputPath: entry.path, outputTablePath: '' }
@@ -1697,7 +1704,15 @@
       </option><option value="apply">Apply grain to this file</option><option value="remove">
         Remove all grain from this file
       </option>
-    </select>{#if grainOp === 'measureSource'}<label for="grain-denoise">Denoise strength</label>
+    </select>{#if grainOp === 'measureSource'}
+      <label for="grain-coverage">Measurement coverage</label>
+      <select id="grain-coverage" bind:value={grainSampleCount}>
+        <option value={0}>Full video</option>
+        {#each [8, 16, 32, 64, 128] as count}
+          <option value={count}>{count} one-second clips</option>
+        {/each}
+      </select>
+      <label for="grain-denoise">Denoise strength</label>
       <div class="inline">
         <input
           id="grain-denoise"
@@ -1707,7 +1722,8 @@
           bind:value={denoise}
           onblur={() => (denoise = Math.max(1, Math.min(16, Math.trunc(denoise || 4))))}
         /><label>
-          <input type="checkbox" bind:checked={keepDenoised} /> Keep the denoised video too
+          <input type="checkbox" bind:checked={keepDenoised} disabled={grainSampleCount > 0} />
+          Keep the denoised video too
         </label>
       </div>{:else if grainOp === 'apply'}<label for="grain-source">Grain from</label><select
         id="grain-source"
@@ -1754,7 +1770,9 @@
   <h3>RESULT</h3>
   <p>
     {grainOp === 'measureSource'
-      ? `Denoises the source with hqdn3d=${denoise}:${denoise * 0.75}:0:0, measures what came out against the original, and writes '<name>.grain.tbl' beside it${keepDenoised ? ", keeping the denoised video as '<name>_denoised.mkv'" : ''}. Works on any source.`
+      ? grainSampleCount
+        ? `Measures ${grainSampleCount} evenly spaced clips of about one second each. Each clip’s most sustained grain model covers its section of the video in '<name>.grain.tbl'. Requires seekable constant-frame-rate video. A complete denoised copy requires Full video.`
+        : `Denoises the source with hqdn3d=${denoise}:${denoise * 0.75}:0:0, measures what came out against the original, and writes '<name>.grain.tbl' beside it${keepDenoised ? ", keeping the denoised video as '<name>_denoised.mkv'" : ''}. Works on any source.`
       : grainOp === 'extract'
         ? "Reads the grain table out of an AV1 file that already synthesises grain, into '<name>.grain.tbl'. Takes seconds; it only reads headers. A file with no grain in it has no table to give."
         : grainOp === 'apply'
@@ -1763,7 +1781,9 @@
   </p>
   {#if grainWarning()}<h3>WARNING</h3>
     <p>{grainWarning()}</p>{/if}
-  <p class="live-note">Changes apply immediately; OK saves them as defaults.</p>
+  <p class="live-note">
+    Changes apply immediately. Measurement coverage resets to Full video when you reopen the app.
+  </p>
   <div class="actions">
     <button
       type="button"
@@ -1774,6 +1794,7 @@
         grainPreset = grainPresets[0] ?? 'Super8';
         denoise = 4;
         keepDenoised = false;
+        grainSampleCount = 0;
         iso = 400;
         chroma = false;
       }}
