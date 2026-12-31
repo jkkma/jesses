@@ -18,7 +18,7 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "tauri": "tauri",
-    "desktop": "tauri dev",
+    "desktop": "tauri dev --config src-tauri/tauri.dev.conf.json",
     "desktop:build": "tauri build",
     "contracts": "cargo run -p media-core --example export_types -- src/lib/ipc/generated.ts",
     "contracts:check": "node scripts/check-contracts.mjs",

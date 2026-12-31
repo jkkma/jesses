@@ -1,4 +1,4 @@
-import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
+import { Channel, invoke as tauriInvoke, isTauri } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { getCurrentWindow, ProgressBarStatus } from '@tauri-apps/api/window';
 import { listen } from '@tauri-apps/api/event';
@@ -54,6 +54,12 @@ import type {
   SavePreferencesRequest,
   PreferenceImportPreview,
 } from './generated';
+
+// MCP monitoring replaces the global invoke when capture starts, after module loading.
+type TauriWindow = Window & { __TAURI__?: typeof import('@tauri-apps/api') };
+const invoke: typeof tauriInvoke = import.meta.env.DEV
+  ? (...args) => ((window as TauriWindow).__TAURI__?.core.invoke ?? tauriInvoke)(...args)
+  : tauriInvoke;
 
 export async function estimateAv1anResources(
   request: Av1anResourceRequest,

@@ -1,0 +1,20 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "build": {
+    "features": ["mcp-bridge"]
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "security": {
+      "capabilities": [
+        "main",
+        "encode-window",
+        {
+          "identifier": "dev-mcp-bridge",
+          "windows": ["main", "quick-convert"],
+          "permissions": ["mcp-bridge:default"]
+        }
+      ]
+    }
+  }
+}

@@ -961,7 +961,7 @@ fn invoke_command(invoke: tauri::ipc::Invoke) -> bool {
 
 pub fn run() {
     let exiting = Arc::new(AtomicU8::new(0));
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .manage(LaunchPaths::default())
         // This must run before setup opens the persisted history and WebView.
         // Scoop launches and version directories all share the same app ID.
@@ -981,7 +981,16 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_notification::init());
+
+    #[cfg(all(debug_assertions, feature = "mcp-bridge"))]
+    let builder = builder.plugin(
+        tauri_plugin_mcp_bridge::Builder::new()
+            .bind_address("127.0.0.1")
+            .build(),
+    );
+
+    builder
         .setup(|app| {
             let main_window = app
                 .config()

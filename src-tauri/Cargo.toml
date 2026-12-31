@@ -12,12 +12,16 @@ description = "Desktop media encoding, muxing, and analysis. Created by jkkma."
 name = "jesses_lib"
 crate-type = ["rlib"]
 
+[features]
+mcp-bridge = ["dep:tauri-plugin-mcp-bridge"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
+tauri-plugin-mcp-bridge = { version = "0.13.3", optional = true }
 tauri-plugin-notification = "2"
 serde_json.workspace = true
 media-core = { path = "../crates/media-core" }

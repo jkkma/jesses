@@ -37,6 +37,12 @@ pnpm install --frozen-lockfile
 pnpm desktop
 ```
 
+`pnpm desktop` enables the Tauri MCP Bridge for local debugging and IPC
+monitoring. Connect your Tauri MCP server to `127.0.0.1:9223` or the port
+printed at startup if 9223 is busy. Local clients can control the app while
+the bridge is running. Use `pnpm tauri dev` to run without it. Release builds
+omit the bridge.
+
 Tool discovery supports explicit `JESSES_<TOOL_ID>` executable overrides, such
 as `JESSES_FFMPEG` and `JESSES_FFPROBE`, verified bundled tools where available,
 and permitted PATH fallbacks. Provider-specific rules also apply. See
