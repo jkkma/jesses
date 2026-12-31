@@ -1,5 +1,10 @@
-//! Run one immutable request: cargo run -p media-runtime --example encode_request -- REQUEST.json
-//! The source is read-only; output publication keeps the normal no-overwrite guard.
+//! Run one immutable encode request.
+//!
+//! For a single request, use `cargo run --locked -p media-runtime --example encode_request -- REQUEST.json`.
+//! The source is read-only, and output publication keeps the normal no-overwrite guard.
+//!
+//! For repeated requests, build once per unchanged checkout and build configuration.
+//! See Headless encode checks in the repository README for locating and reusing the executable.
 use media_runtime::{EncodeRequest, JobManager, JobState};
 use std::{path::PathBuf, time::Duration};
 

@@ -151,6 +151,43 @@ tests can consume substantial disk space; consult the
 [Linux validation record](docs/final-linux-validation.md) for bounded examples
 and qualification history.
 
+### Headless encode checks
+
+The `encode_request` example runs a complete `EncodeRequest` JSON file through
+the normal job manager. Prepare requests with absolute paths to short fixtures
+and unused output destinations. From the repository root in PowerShell 7, build
+the runner once and use the executable path reported by Cargo for each request:
+
+```powershell
+$encodeRunner = cargo build --locked --jobs 1 -p media-runtime --example encode_request --message-format=json-render-diagnostics |
+  ForEach-Object { ConvertFrom-Json -InputObject $_ } |
+  Where-Object { $_.reason -eq 'compiler-artifact' -and
+    $_.target.name -eq 'encode_request' -and $_.target.kind -contains 'example' } |
+  Select-Object -ExpandProperty executable
+if ($LASTEXITCODE -ne 0 -or -not $encodeRunner) { throw 'Encode runner build failed' }
+
+foreach ($request in @('.\target\smoke\request-1.json', '.\target\smoke\request-2.json')) {
+  & $encodeRunner $request
+  if ($LASTEXITCODE -ne 0) { throw "Encode smoke failed for $request" }
+}
+```
+
+Cargo reports the platform-specific executable path even when the target
+directory is overridden. Use a target that can run on this host. To validate
+bundled tools, point `JESSES_TEST_TOOL_RESOURCES` at their qualified resources
+directory before running the example. Rebuild if the checkout, uncommitted
+source, lockfile, toolchain, Cargo configuration, target, profile, or features
+have changed since the build.
+
+Give one person or agent ownership of builds in each Cargo target directory.
+Use focused tests during development and schedule concurrent builds and media
+jobs within available RAM and disk space. Record the revision and local changes,
+build options, tool and fixture identities, commands, and outcomes in a shared
+validation receipt. Reuse a result only when those inputs still match the check
+at hand. Save a checkpoint with completed and pending checks before starting
+long validation. Follow the existing CI and release qualification for changes
+that require it.
+
 See [migration and parity notes](docs/migration-parity.md) for detailed scope,
 [icon assets](assets/branding/README.md), [third-party notices](THIRD_PARTY_NOTICES.md),
 and the [GPL-3.0 license](LICENSE).
