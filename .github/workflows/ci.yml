@@ -41,6 +41,13 @@ jobs:
           sh scripts/check-repository-names.sh --commits "$base..$head"
 
   frontend:
+    # Pushes and reruns have their own groups so they cannot cancel current PR checks.
+    concurrency:
+      group: >-
+        checks-frontend-${{ github.event_name == 'pull_request' && github.run_attempt == '1'
+        && format('pr-{0}', github.event.pull_request.number)
+        || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+      cancel-in-progress: true
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v7.0.1
@@ -63,6 +70,12 @@ jobs:
       - run: pnpm test
 
   desktop:
+    concurrency:
+      group: >-
+        checks-desktop-${{ github.event_name == 'pull_request' && github.run_attempt == '1'
+        && format('pr-{0}', github.event.pull_request.number)
+        || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+      cancel-in-progress: true
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v7.0.1
