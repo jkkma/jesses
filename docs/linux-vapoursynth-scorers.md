@@ -31,10 +31,12 @@ python3 scripts/build-vapoursynth-linux-scorers.py \
 . /tmp/jesses-linux-scorers/env.sh
 ```
 
-The destination must not exist. Failed builds remain available for inspection;
-there is no implicit resume, deletion or replacement of existing outputs. The
-three build streams have separate logs. Sources and original license/patent
-notices are retained in `provenance/`, together with the complete build scripts,
+Use `--jobs 1` to limit local builds to one build job at a time. The default is
+two. The budget applies to the whole recipe because vszip, Julek and L-SMASH
+build in sequence. Each plugin has its own log. The destination must not exist.
+Failed builds remain available for inspection. The recipe has no automatic
+resume, deletion or replacement. Sources and original license/patent notices are
+retained in `provenance/`, together with the complete build scripts,
 locks, shared-codec source closure and hash receipt. Zig dependencies resolve to
 retained local trees, so compilation does not fetch moving dependencies.
 

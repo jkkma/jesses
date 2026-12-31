@@ -1,9 +1,12 @@
-"""Focused hash, closure and runtime-invariance tests for the QTGMC merger."""
+"""Focused build-budget, hash, closure and runtime tests for Windows QTGMC."""
 
+from contextlib import redirect_stderr
 import importlib.util
+import io
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -16,6 +19,11 @@ SCRIPTS = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location("package_av1an_qtgmc", SCRIPTS / "package-av1an-qtgmc.py")
 MERGER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MERGER)
+BUILD_SPEC = importlib.util.spec_from_file_location(
+    "build_package_av1an_qtgmc", SCRIPTS / "build-package-av1an-qtgmc.py",
+)
+BUILDER = importlib.util.module_from_spec(BUILD_SPEC)
+BUILD_SPEC.loader.exec_module(BUILDER)
 
 
 def module_zip(path, *, extra=None):
@@ -98,6 +106,94 @@ def qtgmc_fixture(root):
                     for record in receipt[group] if record["path"] not in MERGER.SOURCE_BUILT_OUTPUTS},
     }
     return delivery, receipt, lock
+
+
+class QtgmcBuildJobsTests(unittest.TestCase):
+    def test_cli_forwards_only_positive_limits_and_defaults_to_four(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            ninja = root / "ninja.exe"
+            ninja.touch()
+            destination = root / "qtgmc"
+            cache = root / "cache"
+            args = [
+                BUILDER.__file__, "--destination", str(destination), "--cache", str(cache), "--ninja", str(ninja),
+            ]
+            for options, jobs in (([], 4), (["--jobs", "1"], 1), (["--jobs", "2"], 2)):
+                with (
+                    self.subTest(options=options),
+                    mock.patch.object(sys, "argv", [*args, *options]),
+                    mock.patch.object(BUILDER, "build") as build,
+                ):
+                    BUILDER.main()
+                    build.assert_called_once_with(destination, cache, ninja, jobs=jobs)
+            for value in ("0", "-1", "invalid"):
+                with (
+                    self.subTest(value=value),
+                    mock.patch.object(sys, "argv", [*args, "--jobs", value]),
+                    mock.patch.object(BUILDER, "build") as build,
+                    redirect_stderr(io.StringIO()) as stderr,
+                    self.assertRaises(SystemExit) as error,
+                ):
+                    BUILDER.main()
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn("jobs must be a positive integer", stderr.getvalue())
+                build.assert_not_called()
+
+    def build_static_plugins(self, root, jobs, run):
+        delivery = root / "delivery"
+        (delivery / "build").mkdir(parents=True)
+        (delivery / "plugins").mkdir()
+        inputs = {
+            name: (None, root / f"{name}.tar") for name in ("vapoursynth", "fft3dfilter", "miscfilters", "fftw")
+        }
+        with (
+            mock.patch.object(BUILDER.support, "unpack", side_effect=lambda archive, destination: destination),
+            mock.patch.object(BUILDER.support, "msvc_environment", return_value=({}, root / "cl.exe", {})),
+            mock.patch.object(BUILDER.support, "run", side_effect=run),
+        ):
+            return BUILDER.build_static_plugins(root, delivery, inputs, root / "cmake.zip", root / "ninja.exe", jobs=jobs)
+
+    def test_fftw_and_plugin_compiles_run_in_order_and_bind_their_logs(self):
+        for jobs in (1, 2, 4):
+            with self.subTest(jobs=jobs), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                calls = []
+
+                def run(command, directory, env, log, timeout):
+                    calls.append(list(map(str, command)))
+                    log.write("simulated successful compile")
+                    if command[0].name == "cl.exe":
+                        output = next(arg.removeprefix("/OUT:") for arg in calls[-1] if arg.startswith("/OUT:"))
+                        Path(output).write_bytes(b"plugin")
+
+                _, records = self.build_static_plugins(root, jobs, run)
+                self.assertEqual([Path(command[0]).name for command in calls], [
+                    "cmake.exe", "cmake.exe", "cl.exe", "cl.exe",
+                ])
+                self.assertEqual(calls[1][1:], [
+                    "--build", str(root / "source-build/fftw-build"), "--parallel", str(jobs),
+                ])
+                self.assertEqual([record["component"] for record in records], ["fft3dfilter", "miscfilters"])
+                self.assertTrue(all(not arg.upper().startswith("/MP") for command in calls[2:] for arg in command[1:]))
+                for record in records:
+                    self.assertEqual(record["runtime"], "static-msvc-/MT")
+                    for key, hash_key in (("path", "sha256"), ("log", "logSha256")):
+                        self.assertEqual(record[hash_key], BUILDER.support.digest(root / "delivery" / record[key]))
+
+    def test_fftw_failure_leaves_log_and_skips_both_plugins(self):
+        def run(command, directory, env, log, timeout):
+            self.assertEqual(command[0].name, "cmake.exe")
+            if command[1] == "--build":
+                log.write("simulated FFTW failure")
+                raise subprocess.CalledProcessError(1, command)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.build_static_plugins(root, 1, run)
+            self.assertIn("FFTW failure", (root / "delivery/build/fftw-static.log").read_text())
+            self.assertEqual(list((root / "delivery/plugins").iterdir()), [])
 
 
 class QtgmcPackageTests(unittest.TestCase):

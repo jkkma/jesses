@@ -7,7 +7,6 @@ resume is attempted. --verify-existing only rechecks supplied artifacts.
 """
 
 import argparse
-import concurrent.futures
 import datetime
 import hashlib
 import importlib.util
@@ -262,8 +261,9 @@ class Build:
         prefix = self.root / "decoder-prefix"
         flags = [f"--prefix={prefix}", "--disable-autodetect", "--disable-programs", "--disable-doc", "--disable-debug", "--disable-shared", "--enable-static", "--enable-pic", "--disable-muxers", "--disable-avdevice", "--disable-avfilter", "--disable-encoders", "--disable-filters", "--disable-devices", "--disable-network", "--enable-libdav1d", "--enable-libvpx", "--enable-zlib", "--disable-bzlib", "--disable-iconv", "--disable-lzma", "--enable-pthreads", "--pkg-config-flags=--static", f"--extra-cflags=-I{self.prefix}/include", f"--extra-ldflags=-L{self.prefix}/lib", "--extra-libs=-lm -lpthread -lstdc++"]
         self.run("lsmash", [decoder / "configure", *flags], cwd=decoder)
-        self.run("lsmash", ["make", f"-j{self.args.jobs}"], cwd=decoder)
-        self.run("lsmash", ["make", "install-libs", "install-headers"], cwd=decoder)
+        make = ["make", f"-j{self.args.jobs}"]
+        self.run("lsmash", make, cwd=decoder)
+        self.run("lsmash", [*make, "install-libs", "install-headers"], cwd=decoder)
         source = self.sources["lsmash"]
         for sub, name in (("xxHash", "xxhash"), ("obuparse", "obuparse"), ("l-smash", "liblsmash")):
             shutil.copytree(self.sources[name], source / sub, dirs_exist_ok=True)
@@ -314,7 +314,7 @@ def parser():
     result.add_argument("--vapoursynth-root", type=Path, required=True, help="Pinned VapourSynth Python package directory containing libvsscript.so and include/")
     result.add_argument("--python", type=Path, default=Path(sys.executable))
     result.add_argument("--cache", type=Path, default=SCRIPTS.parent / "target/tool-download-cache")
-    result.add_argument("--jobs", type=int, default=2)
+    result.add_argument("--jobs", type=int, default=2, help="Total parallel build jobs across the three plugins (1..16, default: %(default)s)")
     return result
 
 
@@ -343,10 +343,9 @@ def main():
     else:
         build = Build(args)
         build.prepare()
-        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-            futures = [pool.submit(operation) for operation in (build.zip, build.julek, build.lsmash)]
-            for future in futures:
-                future.result()
+        build.zip()
+        build.julek()
+        build.lsmash()
         root = build.root
         plugins = build.finish()
         with (root / "qualification.log").open("x", encoding="utf-8") as log:

@@ -32,6 +32,16 @@ support = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(support)
 
 
+def positive_jobs(value):
+    try:
+        jobs = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("jobs must be a positive integer") from error
+    if jobs < 1:
+        raise argparse.ArgumentTypeError("jobs must be a positive integer")
+    return jobs
+
+
 def digest_bytes(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -140,7 +150,7 @@ def deterministic_zip(path, entries):
             archive.writestr(member, payload)
 
 
-def build_static_plugins(destination, delivery, fetched_inputs, cmake_archive, ninja):
+def build_static_plugins(destination, delivery, fetched_inputs, cmake_archive, ninja, *, jobs):
     workspace = destination / "source-build"
     workspace.mkdir()
     vs = support.unpack(fetched_inputs["vapoursynth"][1], workspace / "vapoursynth")
@@ -162,7 +172,7 @@ def build_static_plugins(destination, delivery, fetched_inputs, cmake_archive, n
              "-DENABLE_SSE2=ON", "-DENABLE_THREADS=ON", "-DWITH_COMBINED_THREADS=ON"],
             workspace, env, log, 240,
         )
-        support.run([cmake, "--build", fftw_build, "--parallel", "4"], workspace, env, log, 600)
+        support.run([cmake, "--build", fftw_build, "--parallel", str(jobs)], workspace, env, log, 600)
     common = [
         cl, "/nologo", "/LD", "/MT", "/O2", "/EHsc", "/std:c++17",
         "/DWIN32", "/DNDEBUG", "/D_WINDOWS", "/D_USRDLL",
@@ -205,7 +215,7 @@ def build_static_plugins(destination, delivery, fetched_inputs, cmake_archive, n
     return compiler, records
 
 
-def build(destination, cache, ninja):
+def build(destination, cache, ninja, *, jobs):
     lock = json.loads(LOCK_PATH.read_text(encoding="utf-8"))
     if lock.get("schemaVersion") != 1 or lock.get("target") != "x86_64-pc-windows-msvc":
         raise ValueError("The QTGMC lock does not target Windows x64.")
@@ -253,7 +263,9 @@ def build(destination, cache, ninja):
             output = delivery / relative
             output.write_bytes(payload)
             plugins.append({"id": output.stem, "path": relative, "sha256": support.digest(output)})
-    compiler, source_builds = build_static_plugins(destination, delivery, fetched_inputs, cmake_archive, ninja)
+    compiler, source_builds = build_static_plugins(
+        destination, delivery, fetched_inputs, cmake_archive, ninja, jobs=jobs,
+    )
     plugins.extend({
         "id": Path(record["path"]).stem,
         "path": record["path"],
@@ -331,11 +343,12 @@ def main():
     parser.add_argument("--destination", type=Path, required=True)
     parser.add_argument("--cache", type=Path, default=Path("target/qtgmc-archive-cache"))
     parser.add_argument("--ninja", type=Path, help="Path to the Ninja build executable")
+    parser.add_argument("--jobs", type=positive_jobs, default=4, help="Parallel FFTW build jobs (default: %(default)s)")
     args = parser.parse_args()
     ninja = args.ninja or shutil.which("ninja")
     if not ninja:
         parser.error("Ninja is required to build the pinned single-precision FFTW library.")
-    build(args.destination.absolute(), args.cache.absolute(), Path(ninja).resolve(strict=True))
+    build(args.destination.absolute(), args.cache.absolute(), Path(ninja).resolve(strict=True), jobs=args.jobs)
 
 
 if __name__ == "__main__":
