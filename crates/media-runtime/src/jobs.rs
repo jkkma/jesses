@@ -2329,12 +2329,20 @@ fn append_log(snapshot: &mut JobSnapshot, line: String) {
 }
 
 async fn discover(name: &str, cancel: &watch::Receiver<bool>) -> Result<PathBuf, AppError> {
-    check_cancel(cancel)?;
     let names = [name];
+    discover_tool(name, cancel, find_executable(&names)).await
+}
+
+async fn discover_tool<T>(
+    name: &str,
+    cancel: &watch::Receiver<bool>,
+    find: impl std::future::Future<Output = Result<Option<T>, String>>,
+) -> Result<T, AppError> {
+    check_cancel(cancel)?;
     let result = tokio::select! {
         biased;
         _ = supervisor::cancelled(cancel.clone()) => return Err(canceled()),
-        result = find_executable(&names) => result,
+        result = find => result,
     }
     .map_err(|e| AppError::new("TOOL_DISCOVERY_FAILED", e, None))?;
     check_cancel(cancel)?;

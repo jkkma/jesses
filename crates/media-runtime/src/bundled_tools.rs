@@ -20,6 +20,11 @@ const MANIFEST_LIMIT: u64 = 1024 * 1024;
 const TOOL_LIMIT: u64 = 512 * 1024 * 1024;
 const VERIFICATION_TIMEOUT: Duration = Duration::from_secs(60);
 
+#[cfg(test)]
+thread_local! {
+    static PAYLOAD_READS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 /// Set the package resource root once during desktop startup. This does not
 /// modify PATH, per-user tool installs, or any application data.
 pub fn configure_bundled_tools(resource_dir: PathBuf) -> Result<(), String> {
@@ -82,6 +87,16 @@ pub(crate) fn find(id: &str) -> Result<Option<PathBuf>, String> {
 /// A package integrity check reads full executables and dependencies. Keep its
 /// budget separate from PATH discovery and the eventual version subprocess.
 pub(crate) async fn find_verified(id: &'static str) -> Result<Option<PathBuf>, String> {
+    verify_package(id, move |resources, cancelled| {
+        find_at(&checked_resource_root(resources)?, id, cancelled)
+    })
+    .await
+}
+
+async fn verify_package<T: Send + 'static>(
+    id: &'static str,
+    verify: impl FnOnce(&Path, &dyn Fn() -> bool) -> Result<Option<T>, String> + Send + 'static,
+) -> Result<Option<T>, String> {
     let Some(resource_dir) = RESOURCE_DIRECTORY.get() else {
         return Ok(None);
     };
@@ -90,8 +105,7 @@ pub(crate) async fn find_verified(id: &'static str) -> Result<Option<PathBuf>, S
     let worker = tokio::task::spawn_blocking(move || {
         let cancelled = || cancelled.load(Ordering::Relaxed);
         check_cancelled(id, &cancelled)?;
-        let root = checked_resource_root(resource_dir)?;
-        find_at(&root, id, &cancelled)
+        verify(resource_dir, &cancelled)
     });
     match tokio::time::timeout(VERIFICATION_TIMEOUT, worker).await {
         Ok(Ok(result)) => result,
@@ -123,11 +137,7 @@ fn checked_resource_root(resource_dir: &Path) -> Result<PathBuf, String> {
     Ok(root)
 }
 
-fn find_at(
-    root: &Path,
-    id: &str,
-    cancelled: &impl Fn() -> bool,
-) -> Result<Option<PathBuf>, String> {
+fn find_at(root: &Path, id: &str, cancelled: &dyn Fn() -> bool) -> Result<Option<PathBuf>, String> {
     Ok(find_tool_at(root, id, cancelled)?.map(|tool| tool.executable))
 }
 
@@ -136,35 +146,93 @@ struct VerifiedTool {
     support: HashSet<PathBuf>,
 }
 
+#[derive(Debug)]
+pub(crate) struct Av1anWithRuntime {
+    pub executable: PathBuf,
+    // Callers distinguish a frameserver error from an executable discovery error.
+    pub frameserver: Result<Option<PathBuf>, String>,
+}
+
+pub(crate) async fn find_verified_av1an() -> Result<Option<Av1anWithRuntime>, String> {
+    verify_package("av1an", find_verified_av1an_at).await
+}
+
+fn find_verified_av1an_at(
+    resources: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<Av1anWithRuntime>, String> {
+    let root = checked_resource_root(resources)?;
+    Ok(find_tool_at(&root, "av1an", cancelled)?.map(|verified| {
+        let frameserver = packaged_av1an_path(&root, &verified.executable)
+            .map(|expected| {
+                let directory = check_av1an_runtime(&expected, &verified)?;
+                checked_resource_root(resources)?;
+                Ok(directory)
+            })
+            .transpose();
+        Av1anWithRuntime {
+            executable: verified.executable,
+            frameserver,
+        }
+    }))
+}
+
+/// Check a selected executable at a separate authorization point.
+pub(crate) async fn verify_av1an_runtime(executable: &Path) -> Result<Option<PathBuf>, String> {
+    let executable = executable.to_owned();
+    verify_package("av1an", move |resources, cancelled| {
+        av1an_runtime_in_package(resources, &executable, cancelled)
+    })
+    .await
+}
+
 /// Portable frameserver paths only when the selected executable is this bundle.
 /// An explicit executable outside the package keeps its external environment.
 pub(crate) fn av1an_runtime(executable: &Path) -> Result<Option<PathBuf>, String> {
     let Some(resources) = RESOURCE_DIRECTORY.get() else {
         return Ok(None);
     };
-    let runtime = av1an_runtime_at(&resources.join("resources/tools"), executable)?;
+    av1an_runtime_in_package(resources, executable, &|| false)
+}
+
+fn av1an_runtime_in_package(
+    resources: &Path,
+    executable: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<PathBuf>, String> {
+    let runtime = av1an_runtime_at(&resources.join("resources/tools"), executable, cancelled)?;
     if runtime.is_some() {
         checked_resource_root(resources)?;
     }
     Ok(runtime)
 }
 
-fn av1an_runtime_at(root: &Path, executable: &Path) -> Result<Option<PathBuf>, String> {
+fn packaged_av1an_path(root: &Path, executable: &Path) -> Option<PathBuf> {
     #[cfg(windows)]
     let expected = root.join("av1an/av1an.exe");
     #[cfg(not(windows))]
     let expected = root.join("av1an/av1an");
-    let Some(expected) = expected.canonicalize().ok() else {
+    let expected = expected.canonicalize().ok()?;
+    (executable.canonicalize().ok().as_ref() == Some(&expected)).then_some(expected)
+}
+
+fn av1an_runtime_at(
+    root: &Path,
+    executable: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<PathBuf>, String> {
+    let Some(expected) = packaged_av1an_path(root, executable) else {
         return Ok(None);
     };
-    if executable.canonicalize().ok().as_ref() != Some(&expected) {
-        return Ok(None);
-    }
     let verified =
-        find_tool_at(root, "av1an", &|| false)?.ok_or("The bundled av1an record is missing.")?;
+        find_tool_at(root, "av1an", cancelled)?.ok_or("The bundled av1an record is missing.")?;
     if verified.executable != expected {
         return Err("The bundled av1an record changed its executable path.".into());
     }
+    check_av1an_runtime(&expected, &verified).map(Some)
+}
+
+fn check_av1an_runtime(expected: &Path, verified: &VerifiedTool) -> Result<PathBuf, String> {
     let directory = expected
         .parent()
         .expect("bundled executable parent")
@@ -193,7 +261,7 @@ fn av1an_runtime_at(root: &Path, executable: &Path) -> Result<Option<PathBuf>, S
     if actual != verified.support {
         return Err("The bundled frameserver inventory differs from its verified manifest.".into());
     }
-    Ok(Some(directory))
+    Ok(directory)
 }
 
 pub(crate) fn frameserver_environment(
@@ -275,7 +343,7 @@ fn runtime_inventory(
     Ok(())
 }
 
-fn check_cancelled(id: &str, cancelled: &impl Fn() -> bool) -> Result<(), String> {
+fn check_cancelled(id: &str, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
     if cancelled() {
         return Err(format!("Bundled {id} verification was canceled."));
     }
@@ -285,7 +353,7 @@ fn check_cancelled(id: &str, cancelled: &impl Fn() -> bool) -> Result<(), String
 fn find_tool_at(
     root: &Path,
     id: &str,
-    cancelled: &impl Fn() -> bool,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<VerifiedTool>, String> {
     check_cancelled(id, cancelled)?;
     let root_metadata = match fs::symlink_metadata(root) {
@@ -371,7 +439,7 @@ fn verify_payload(
     checksum: &str,
     id: &str,
     executable: bool,
-    cancelled: &impl Fn() -> bool,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<PathBuf, String> {
     check_cancelled(id, cancelled)?;
     let relative = Path::new(name);
@@ -427,6 +495,11 @@ fn verify_payload(
     }
     let mut file =
         File::open(&path).map_err(|error| format!("Cannot open bundled {id}: {error}"))?;
+    #[cfg(test)]
+    PAYLOAD_READS.with(|reads| {
+        let (files, bytes) = reads.get();
+        reads.set((files + 1, bytes));
+    });
     let mut hash = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
     loop {
@@ -438,6 +511,11 @@ fn verify_payload(
             break;
         }
         hash.update(&buffer[..read]);
+        #[cfg(test)]
+        PAYLOAD_READS.with(|reads| {
+            let (files, bytes) = reads.get();
+            reads.set((files, bytes + read));
+        });
     }
     check_cancelled(id, cancelled)?;
     if !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(checksum) {
@@ -634,18 +712,16 @@ mod tests {
         assert!(find_at(&fixture.0, "ffmpeg").unwrap_err().contains("path"));
     }
 
-    #[test]
-    fn portable_av1an_requires_a_complete_unchanged_runtime_inventory() {
-        let fixture = Fixture::new();
+    fn stage_av1an(root: &Path, engine: &[u8]) -> (PathBuf, PathBuf, &'static [&'static str]) {
         let executable_name = if cfg!(windows) {
             "av1an/av1an.exe"
         } else {
             "av1an/av1an"
         };
-        let executable = fixture.0.join(executable_name);
-        let runtime = fixture.0.join("av1an/python/Lib/site-packages/vapoursynth");
+        let executable = root.join(executable_name);
+        let runtime = root.join("av1an/python/Lib/site-packages/vapoursynth");
         fs::create_dir_all(&runtime).unwrap();
-        fs::write(&executable, b"engine").unwrap();
+        fs::write(&executable, engine).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -664,17 +740,88 @@ mod tests {
             ]
         };
         let support: Vec<_> = names.iter().map(|name| {
-            fs::write(fixture.0.join(name), b"runtime").unwrap();
+            fs::write(root.join(name), b"runtime").unwrap();
             serde_json::json!({"path": name, "sha256": format!("{:x}", Sha256::digest(b"runtime"))})
         }).collect();
-        let manifest = serde_json::json!({"schemaVersion": 1, "target": target(), "tools": [{"id": "av1an", "path": executable_name, "sha256": format!("{:x}", Sha256::digest(b"engine")), "supportFiles": support}]});
+        let manifest = serde_json::json!({"schemaVersion": 1, "target": target(), "tools": [{"id": "av1an", "path": executable_name, "sha256": format!("{:x}", Sha256::digest(engine)), "supportFiles": support}]});
         fs::write(
-            fixture.0.join("manifest.json"),
+            root.join("manifest.json"),
             serde_json::to_vec(&manifest).unwrap(),
         )
         .unwrap();
+        (executable, runtime, names)
+    }
+
+    #[test]
+    fn av1an_runtime_discovery_hashes_each_payload_once_and_rechecks_each_lookup() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("resources/tools");
+        let engine = vec![17; 128 * 1024 + 3];
+        let (_, runtime, support) = stage_av1an(&root, &engine);
+        let total_files = 1 + support.len();
+        let total_bytes = engine.len() + support.len() * b"runtime".len();
+
+        // The previous lookup verified the package and then reopened it to select the environment.
+        PAYLOAD_READS.set((0, 0));
+        let executable = find_at(&root, "av1an").unwrap().unwrap();
+        let previous = av1an_runtime_in_package(&fixture.0, &executable, &|| false).unwrap();
+        let baseline = PAYLOAD_READS.get();
+        assert_eq!(baseline, (total_files * 2, total_bytes * 2));
+
+        PAYLOAD_READS.set((0, 0));
+        let found = find_verified_av1an_at(&fixture.0, &|| false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.executable, executable);
+        assert_eq!(found.frameserver.unwrap(), previous);
+        let combined = PAYLOAD_READS.get();
+        assert_eq!(combined, (total_files, total_bytes));
+        eprintln!("AV1AN fixture (payloads hashed, bytes hashed): {baseline:?} -> {combined:?}");
+
+        let dependency = root.join(support[0]);
+        let original = fs::metadata(&dependency).unwrap();
+        fs::write(&dependency, b"changed").unwrap();
+        File::options()
+            .write(true)
+            .open(&dependency)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(original.modified().unwrap()))
+            .unwrap();
+        let changed = fs::metadata(&dependency).unwrap();
+        assert_eq!(changed.len(), original.len());
+        assert_eq!(changed.modified().unwrap(), original.modified().unwrap());
+        assert!(
+            find_verified_av1an_at(&fixture.0, &|| false)
+                .unwrap_err()
+                .contains("integrity")
+        );
+        assert!(
+            av1an_runtime_in_package(&fixture.0, &executable, &|| false)
+                .unwrap_err()
+                .contains("integrity")
+        );
+
+        fs::write(&dependency, b"runtime").unwrap();
         assert_eq!(
-            av1an_runtime_at(&fixture.0, &executable)
+            find_verified_av1an_at(&fixture.0, &|| false)
+                .unwrap()
+                .unwrap()
+                .frameserver
+                .unwrap()
+                .unwrap()
+                .canonicalize()
+                .unwrap(),
+            runtime.canonicalize().unwrap(),
+        );
+    }
+
+    #[test]
+    fn portable_av1an_requires_a_complete_unchanged_runtime_inventory() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("resources/tools");
+        let (executable, runtime, names) = stage_av1an(&root, b"engine");
+        assert_eq!(
+            av1an_runtime_in_package(&fixture.0, &executable, &|| false)
                 .unwrap()
                 .unwrap()
                 .canonicalize()
@@ -684,19 +831,38 @@ mod tests {
         let injected = runtime.join("unlisted-plugin.dll");
         fs::write(&injected, b"unexpected plugin").unwrap();
         assert!(
-            av1an_runtime_at(&fixture.0, &executable)
+            av1an_runtime_in_package(&fixture.0, &executable, &|| false)
+                .unwrap_err()
+                .contains("inventory")
+        );
+        assert!(
+            find_verified_av1an_at(&fixture.0, &|| false)
+                .unwrap()
+                .unwrap()
+                .frameserver
                 .unwrap_err()
                 .contains("inventory")
         );
         fs::remove_file(injected).unwrap();
-        fs::write(fixture.0.join(names[0]), b"changed").unwrap();
+        fs::write(root.join(names[0]), b"changed").unwrap();
         assert!(
-            av1an_runtime_at(&fixture.0, &executable)
+            av1an_runtime_in_package(&fixture.0, &executable, &|| false)
                 .unwrap_err()
                 .contains("integrity")
         );
         let external = fixture.0.join("external.exe");
         fs::write(&external, b"external choice").unwrap();
-        assert!(av1an_runtime_at(&fixture.0, &external).unwrap().is_none());
+        // An external selection does not consult even a malformed package manifest.
+        fs::write(root.join("manifest.json"), b"invalid manifest").unwrap();
+        assert!(
+            av1an_runtime_in_package(&fixture.0, &external, &|| false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            av1an_runtime_in_package(&fixture.0, &executable, &|| false)
+                .unwrap_err()
+                .contains("manifest")
+        );
     }
 }

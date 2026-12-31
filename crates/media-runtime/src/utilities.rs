@@ -180,8 +180,15 @@ fn ensure_absent(path: &Path) -> Result<(), AppError> {
 }
 
 async fn tool(name: &str, purpose: &str) -> Result<PathBuf, AppError> {
-    find_utility_executable(&[name])
-        .await
+    require_utility_tool(name, purpose, find_utility_executable(&[name])).await
+}
+
+async fn require_utility_tool<T>(
+    name: &str,
+    purpose: &str,
+    find: impl std::future::Future<Output = Result<Option<T>, String>>,
+) -> Result<T, AppError> {
+    find.await
         .map_err(|detail| error("UTILITY_DEPENDENCY_CHECK_FAILED", detail, None))?
         .ok_or_else(|| {
             error(

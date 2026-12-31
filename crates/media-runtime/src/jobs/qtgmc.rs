@@ -1,7 +1,8 @@
 //! Managed QTGMC scripts. User paths are data literals and the selected
 //! frameserver is exercised before any output is created.
-use super::{NEXT_ID, discover, encode_plan::Plan, files, process_error, rate_control::Stats};
+use super::{NEXT_ID, discover_tool, encode_plan::Plan, files, process_error, rate_control::Stats};
 use crate::supervisor::{self, ChildEnvironment, CommandSpec};
+use crate::{bundled_tools::Av1anWithRuntime, discovery::find_av1an_with_runtime};
 use media_core::{AppError, DeinterlaceMode, FieldOrder, QtgmcPreset, QtgmcSettings};
 use std::{
     ffi::OsString,
@@ -16,7 +17,9 @@ pub(crate) struct Runtime {
     pub environment: Option<ChildEnvironment>,
 }
 
-fn optional_av1an(result: Result<PathBuf, AppError>) -> Result<Option<PathBuf>, AppError> {
+fn optional_av1an(
+    result: Result<Av1anWithRuntime, AppError>,
+) -> Result<Option<Av1anWithRuntime>, AppError> {
     match result {
         Ok(path) => Ok(Some(path)),
         Err(error) if error.code == "TOOL_MISSING" => Ok(None),
@@ -25,9 +28,13 @@ fn optional_av1an(result: Result<PathBuf, AppError>) -> Result<Option<PathBuf>, 
 }
 
 pub(crate) async fn runtime(cancel: &watch::Receiver<bool>) -> Result<Runtime, AppError> {
-    let av1an = optional_av1an(discover("av1an", cancel).await)?;
-    if let Some(av1an) = av1an {
-        let bundled = crate::bundled_tools::av1an_runtime(&av1an)
+    let av1an = optional_av1an(discover_tool("av1an", cancel, find_av1an_with_runtime()).await)?;
+    if let Some(Av1anWithRuntime {
+        executable: av1an,
+        frameserver,
+    }) = av1an
+    {
+        let bundled = frameserver
             .map_err(|detail| files::error("QTGMC_DEPENDENCY_MISSING", detail, &av1an))?;
         let portable = av1an.parent().expect("absolute av1an path").join("vsynth");
         let directory = bundled.or_else(|| portable.is_dir().then_some(portable));
